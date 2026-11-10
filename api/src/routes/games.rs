@@ -1324,8 +1324,8 @@ pub async fn timeline_handler(
             Some((id, url))
         })
         .collect();
-    let digest_rows = game_detail::day_digest_rows(&day_msgs, &digest_avatars);
-    ctx.insert("day_digest_rows", &digest_rows);
+    let digest_html = game_detail::render_day_summary(&day_msgs, &digest_avatars);
+    ctx.insert("day_digest_html", &digest_html);
     ctx.insert("digest_day", &digest_day);
 
     ctx.insert("selected_day", &selected_day);
