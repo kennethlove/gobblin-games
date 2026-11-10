@@ -1531,7 +1531,10 @@ fn fold_lis(lis: Vec<String>) -> String {
 fn avatar_imgs(avatars: &[String]) -> String {
     let mut out = String::from("<div class=\"digest-avatars\">");
     for a in avatars {
-        out.push_str(&format!("<img src=\"{}\" alt=\"\">", html_escape(a)));
+        out.push_str(&format!(
+            "<img class=\"digest-avatar\" src=\"{}\" alt=\"\">",
+            html_escape(a)
+        ));
     }
     out.push_str("</div>");
     out
