@@ -503,6 +503,129 @@ pub fn group_fights(msgs: &[shared::messages::GameMessage]) -> Vec<FightGroup<'_
     groups
 }
 
+/// Merge the runs of one fight: deaths, wounds, flee narration and hazard
+/// events all split the stream, and one fight must yield one row. Runs merge
+/// when they share a combatant (or carry no combatants of their own — a lone
+/// closing result). The gap's outcome messages feed the merged row's outcome
+/// lines; anything else in the gap keeps its own row.
+fn merge_fight_groups(
+    msgs: &[shared::messages::GameMessage],
+) -> Vec<(
+    FightGroup<'_>,
+    Vec<usize>,
+    std::collections::BTreeSet<String>,
+)> {
+    let mut merged: Vec<(
+        FightGroup<'_>,
+        Vec<usize>,
+        std::collections::BTreeSet<String>,
+    )> = Vec::new();
+    for g in group_fights(msgs) {
+        let parts = fight_participants(&g);
+        let merge = match merged.last() {
+            Some((prev, _, prev_parts)) if prev.end <= g.start => {
+                parts.is_empty() || prev_parts.is_empty() || !prev_parts.is_disjoint(&parts)
+            }
+            _ => false,
+        };
+        if merge {
+            let (prev, gap, prev_parts) = merged.last_mut().expect("checked above");
+            gap.extend(prev.end..g.start);
+            prev.end = g.end;
+            prev.beats.extend(g.beats);
+            prev.joins.extend(g.joins);
+            if prev.result.is_none() {
+                prev.result = g.result;
+            }
+            prev_parts.extend(parts);
+        } else {
+            merged.push((g, Vec::new(), parts));
+        }
+    }
+    merged
+}
+
+/// One row per fight for the combat section: the time span first, then every
+/// fighter's avatar and name — winners bold, the dead grayed.
+pub fn render_combat_rows(
+    msgs: &[shared::messages::GameMessage],
+    avatars: &std::collections::HashMap<String, String>,
+) -> String {
+    use shared::messages::MessagePayload;
+    use std::collections::HashSet;
+
+    let mut html = String::new();
+    for (g, _, _) in merge_fight_groups(msgs) {
+        // First-seen order: beat actors and targets, then joiners.
+        let mut fighters: Vec<(String, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for m in g.beats.iter().chain(g.joins.iter()) {
+            let refs: Vec<&shared::messages::CharacterRef> = match &m.payload {
+                MessagePayload::CombatBeat(b) => {
+                    std::iter::once(&b.actor).chain(b.target.iter()).collect()
+                }
+                MessagePayload::CombatJoined { character, .. } => vec![character],
+                _ => Vec::new(),
+            };
+            for c in refs {
+                let id = c.identifier.to_string();
+                if seen.insert(id.clone()) {
+                    fighters.push((id, c.name.clone()));
+                }
+            }
+        }
+        // Winners from the result; the dead from the kills inside the merged
+        // span plus the outcome messages trailing it.
+        let mut winners: HashSet<String> = HashSet::new();
+        if let Some((_, shared::combat_beat::CombatResult::Victory { victors })) = g.result {
+            for v in victors {
+                winners.insert(v.identifier.to_string());
+            }
+        }
+        let mut dead: HashSet<String> = HashSet::new();
+        let span_end = g.end.min(msgs.len());
+        let mut w = g.start;
+        while w < span_end || (w < msgs.len() && is_fight_outcome(&msgs[w])) {
+            if let MessagePayload::CharacterKilled { victim, .. } = &msgs[w].payload {
+                dead.insert(victim.identifier.to_string());
+            }
+            w += 1;
+        }
+        let pad = |s: String| {
+            if s.len() < 2 { format!("0{s}") } else { s }
+        };
+        let first = pad(msgs[g.start].phase.to_string());
+        let last = pad(msgs[span_end - 1].phase.to_string());
+        let time = if first == last {
+            first
+        } else {
+            format!("{first}–{last}")
+        };
+
+        html.push_str("<div class=\"combat-row\">");
+        html.push_str(&format!("<span class=\"combat-time\">{time}</span>"));
+        html.push_str("<span class=\"combat-fighters\">");
+        for (id, name) in &fighters {
+            let src = avatars
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| crate::storage::goblin_avatar_url(id));
+            let mut class = String::from("combat-fighter");
+            if winners.contains(id) {
+                class.push_str(" is-winner");
+            }
+            if dead.contains(id) {
+                class.push_str(" is-dead");
+            }
+            html.push_str(&format!(
+                "<span class=\"{class}\"><img class=\"combat-avatar\" src=\"{src}\" alt=\"\">{name}</span>"
+            ));
+        }
+        html.push_str("</span></div>");
+    }
+    html
+}
+
 /// Fight sections for the dedicated replay view (vt9): nav facts plus the
 /// full card with EVERY round open — the timeline down-ranks, replay inspects.
 pub fn replay_sections(msgs: &[shared::messages::GameMessage]) -> Vec<serde_json::Value> {
@@ -1381,7 +1504,7 @@ fn day_digest_items(
     avatars: &std::collections::HashMap<String, String>,
 ) -> Vec<(usize, DigestItem)> {
     use shared::messages::MessagePayload;
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{HashMap, HashSet};
 
     let avatar_of = |c: &shared::messages::CharacterRef| {
         avatars
@@ -1427,34 +1550,7 @@ fn day_digest_items(
         }
     }
 
-    // One fight must yield one row: deaths, wounds, flee narration and
-    // hazard events all split the stream into several runs. Merge runs
-    // that share a combatant (or carry no combatants of their own — a
-    // lone closing result). The gap's outcome messages feed the merged
-    // row's outcome lines; anything else in the gap keeps its own row.
-    let mut merged: Vec<(FightGroup<'_>, Vec<usize>, BTreeSet<String>)> = Vec::new();
-    for g in group_fights(msgs) {
-        let parts = fight_participants(&g);
-        let merge = match merged.last() {
-            Some((prev, _, prev_parts)) if prev.end <= g.start => {
-                parts.is_empty() || prev_parts.is_empty() || !prev_parts.is_disjoint(&parts)
-            }
-            _ => false,
-        };
-        if merge {
-            let (prev, gap, prev_parts) = merged.last_mut().expect("checked above");
-            gap.extend(prev.end..g.start);
-            prev.end = g.end;
-            prev.beats.extend(g.beats);
-            prev.joins.extend(g.joins);
-            if prev.result.is_none() {
-                prev.result = g.result;
-            }
-            prev_parts.extend(parts);
-        } else {
-            merged.push((g, Vec::new(), parts));
-        }
-    }
+    let merged = merge_fight_groups(msgs);
     // Indices whose own row rides a fight row instead: combat payloads
     // and outcome messages inside a merged fight's span.
     let mut attached: HashSet<usize> = HashSet::new();
@@ -3810,6 +3906,43 @@ mod day_summary_card_tests {
 
     /// Health events reword to plain speech; debug brackets and
     /// behind-the-scenes parens never reach the summary.
+    #[test]
+    fn combat_rows_carry_time_winner_and_deaths() {
+        let mut msgs = vec![
+            joined(1, "Chaz", "side-2"),
+            beat(1, "Alice", "Bob", swing_miss(), true),
+            killed("Bob"),
+            ended(shared::combat_beat::CombatResult::Victory {
+                victors: vec![cref("Alice")],
+            }),
+            // A non-combat line between the two fights.
+            killed("Zed"),
+            beat(1, "Drew", "Eve", swing_miss(), false),
+            ended(shared::combat_beat::CombatResult::Draw),
+        ];
+        let avatars = std::collections::HashMap::from([(
+            "id-Alice".to_string(),
+            "/uploads/avatars/alice.png".to_string(),
+        )]);
+
+        let html = render_combat_rows(&msgs, &avatars);
+        // Two fights: the Alice/Bob one (merged across the kill) and the draw.
+        assert_eq!(html.matches("combat-row").count(), 2, "{html}");
+        // Winner bold exactly once (the draw carries nobody); the dead grayed.
+        assert_eq!(html.matches("is-winner").count(), 1, "{html}");
+        assert!(html.contains("is-dead"), "{html}");
+        assert!(
+            html.contains("Chaz") && html.contains("Alice") && html.contains("Bob"),
+            "{html}"
+        );
+        assert!(html.contains("/uploads/avatars/alice.png"), "{html}");
+        assert!(html.contains("combat-time"), "{html}");
+
+        // A day without fights renders no section body.
+        msgs.clear();
+        assert_eq!(render_combat_rows(&msgs, &avatars), "");
+    }
+
     #[test]
     fn render_day_summary_rewords_health_and_strips_debug_chaff() {
         let msgs = vec![
