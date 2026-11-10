@@ -1271,6 +1271,19 @@ fn kind_word(kind: shared::messages::AreaEventKind) -> &'static str {
     }
 }
 
+/// CSS-safe colour slug for the gantt bars — one class per kind.
+fn kind_slug(kind: shared::messages::AreaEventKind) -> &'static str {
+    use shared::messages::AreaEventKind;
+    match kind {
+        AreaEventKind::Fire => "fire",
+        AreaEventKind::Flood => "flood",
+        AreaEventKind::Earthquake => "quake",
+        AreaEventKind::Hazard => "hazard",
+        AreaEventKind::Storm => "storm",
+        AreaEventKind::Other => "other",
+    }
+}
+
 /// Combatants named anywhere in a fight run — recognises the several
 /// fragments one fight leaves in the stream.
 fn fight_participants(g: &FightGroup<'_>) -> std::collections::BTreeSet<String> {
@@ -2143,6 +2156,8 @@ struct ForecastRow {
     area: String,
     triangle: Option<u8>,
     noun: String,
+    /// Coarse kind slug for the bar colour (`fc-fire`, `fc-quake`, ...).
+    kind: &'static str,
     first: shared::messages::Phase,
     last: shared::messages::Phase,
 }
@@ -2164,7 +2179,7 @@ fn capitalize(s: &str) -> String {
 fn forecast_rows(msgs: &[shared::messages::GameMessage]) -> Vec<ForecastRow> {
     let mut rows: Vec<ForecastRow> = Vec::new();
     for m in msgs {
-        let (area_id, area, triangle, noun) = match &m.payload {
+        let (area_id, area, triangle, noun, kind) = match &m.payload {
             shared::messages::MessagePayload::AreaEvent {
                 area,
                 kind,
@@ -2182,6 +2197,7 @@ fn forecast_rows(msgs: &[shared::messages::GameMessage]) -> Vec<ForecastRow> {
                     area.name.clone(),
                     *triangle,
                     capitalize(raw),
+                    kind_slug(*kind),
                 )
             }
             _ => continue,
@@ -2203,6 +2219,7 @@ fn forecast_rows(msgs: &[shared::messages::GameMessage]) -> Vec<ForecastRow> {
                 area,
                 triangle,
                 noun,
+                kind,
                 first: m.phase,
                 last: m.phase,
             }),
@@ -2224,134 +2241,85 @@ fn forecast_line(r: &ForecastRow) -> String {
     }
 }
 
-/// The arena as flat hexes: every area hex drawn, wedges that saw a
-/// hazard that day filled and tooltipped with their forecast line.
-/// Geometry mirrors `Axial::to_pixel` (pointy-top); wedge i spans
-/// corner i..i+1 — the edge in axial direction i, so Triangle N lands
-/// on wedge N-1 (same indexing as `SubTriangle`).
-fn forecast_svg(rows: &[ForecastRow], layout: &[(String, String, areas::hex::Axial)]) -> String {
-    const SIZE: f64 = 44.0;
-    let corners: [(f64, f64); 6] = {
-        let s = SIZE;
-        let h = SIZE * 3.0_f64.sqrt() / 2.0;
-        [
-            (0.0, -s),
-            (h, -s / 2.0),
-            (h, s / 2.0),
-            (0.0, s),
-            (-h, s / 2.0),
-            (-h, -s / 2.0),
-        ]
-    };
-    let hex_points: String = corners
-        .iter()
-        .map(|(x, y)| format!("{x:.1},{y:.1}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    for (_, _, ax) in layout {
-        let (cx, cy) = ax.to_pixel(SIZE);
-        for (dx, dy) in corners {
-            min_x = min_x.min(cx + dx);
-            min_y = min_y.min(cy + dy);
-            max_x = max_x.max(cx + dx);
-            max_y = max_y.max(cy + dy);
-        }
-    }
-    let pad = 8.0;
-    let mut out = format!(
-        "<svg class=\"forecast-map\" viewBox=\"{:.1} {:.1} {:.1} {:.1}\" role=\"img\" aria-label=\"Arena map with the day's hazards\">",
-        min_x - pad,
-        min_y - pad,
-        (max_x - min_x) + pad * 2.0,
-        (max_y - min_y) + pad * 2.0
+/// Gantt-style forecast: the day's twelve phases (06..04) along the
+/// top, one row per triangle that saw an event, and a coloured bar
+/// per hazard span. Bars in a row pack into lanes so overlapping
+/// hazards never cover each other; the label rides beside the bar.
+fn forecast_gantt(rows: &[ForecastRow]) -> String {
+    const SLOTS: f64 = 12.0;
+    let mut out = String::from(
+        "<div class=\"gantt-axis\"><div class=\"gantt-label\"></div><div class=\"gantt-track\">",
     );
-    for (area_id, name, ax) in layout {
-        let (cx, cy) = ax.to_pixel(SIZE);
-        let hit: Vec<&ForecastRow> = rows.iter().filter(|r| &r.area_id == area_id).collect();
-        let hex_hit = hit.iter().any(|r| r.triangle.is_none());
-        out.push_str(&format!(
-            "<g class=\"fc-area\" transform=\"translate({cx:.1} {cy:.1})\">"
-        ));
-        out.push_str(&format!(
-            "<polygon class=\"fc-hex{}\" points=\"{hex_points}\">",
-            if hex_hit { " fc-hex-hit" } else { "" }
-        ));
-        if hex_hit {
-            let titles: Vec<String> = hit
-                .iter()
-                .filter(|r| r.triangle.is_none())
-                .map(|r| html_escape(&forecast_line(r)))
-                .collect();
-            out.push_str(&format!("<title>{}</title>", titles.join(" · ")));
+    for i in 0..12u8 {
+        let hour = (6 + i * 2) % 24;
+        out.push_str(&format!("<span class=\"gantt-tick\">{hour:02}</span>"));
+    }
+    out.push_str("</div></div>");
+    // Rows arrive sorted by (area, triangle, noun): consecutive rows
+    // with the same place share one gantt row.
+    let mut i = 0;
+    while i < rows.len() {
+        let start = i;
+        while i < rows.len()
+            && rows[i].area_id == rows[start].area_id
+            && rows[i].triangle == rows[start].triangle
+        {
+            i += 1;
         }
-        out.push_str("</polygon>");
-        for i in 0..6u8 {
-            let (x1, y1) = corners[i as usize];
-            let (x2, y2) = corners[(i as usize + 1) % 6];
-            let points = format!("0,0 {x1:.1},{y1:.1} {x2:.1},{y2:.1}");
-            let wedge_rows: Vec<&ForecastRow> = hit
+        let group = &rows[start..i];
+        let label = match group[0].triangle {
+            Some(t) => format!("{}, Triangle {}", group[0].area, t),
+            None => group[0].area.clone(),
+        };
+        // Greedy lane packing: bars are start-sorted, so a lane's last
+        // bar always has the lane's latest end.
+        let mut bars: Vec<&ForecastRow> = group.iter().collect();
+        bars.sort_by_key(|r| (r.first.ord(), r.last.ord()));
+        let mut lanes: Vec<Vec<&ForecastRow>> = Vec::new();
+        for bar in bars {
+            let slot = bar.first.ord();
+            let placed = lanes
                 .iter()
-                .filter(|r| r.triangle == Some(i + 1))
-                .copied()
-                .collect();
-            if wedge_rows.is_empty() {
-                out.push_str(&format!(
-                    "<polygon class=\"fc-wedge\" points=\"{points}\"/>"
-                ));
-            } else {
-                let titles: Vec<String> = wedge_rows
-                    .iter()
-                    .map(|r| html_escape(&forecast_line(r)))
-                    .collect();
-                out.push_str(&format!(
-                    "<polygon class=\"fc-wedge fc-wedge-hit\" points=\"{points}\"><title>{}</title></polygon>",
-                    titles.join(" · ")
-                ));
+                .position(|l| l.last().unwrap().last.ord() < slot);
+            match placed {
+                Some(k) => lanes[k].push(bar),
+                None => lanes.push(vec![bar]),
             }
         }
         out.push_str(&format!(
-            "<text class=\"fc-label\" y=\"3\">{}</text>",
-            html_escape(name)
+            "<div class=\"gantt-row\"><div class=\"gantt-label\">{}</div><div class=\"gantt-track\">",
+            html_escape(&label)
         ));
-        out.push_str("</g>");
+        for lane in &lanes {
+            out.push_str("<div class=\"gantt-lane\">");
+            for bar in lane {
+                let left = f64::from(bar.first.ord()) / SLOTS * 100.0;
+                let width = f64::from(bar.last.ord() + 1 - bar.first.ord()) / SLOTS * 100.0;
+                out.push_str(&format!(
+                    "<span class=\"gantt-bar fc-{}\" style=\"left:{left:.2}%;width:{width:.2}%\" title=\"{}\"><span class=\"gantt-bar-name\">{}</span></span>",
+                    bar.kind,
+                    html_escape(&forecast_line(bar)),
+                    html_escape(&bar.noun),
+                ));
+            }
+            out.push_str("</div>");
+        }
+        out.push_str("</div></div>");
     }
-    out.push_str("</svg>");
     out
 }
 
-/// Forecast (ov4): arena map + one line per hazard the day saw. Empty
-/// when the day had no area events — the section stays out of the way.
-pub fn render_forecast(
-    msgs: &[shared::messages::GameMessage],
-    areas: &[areas::AreaDetails],
-) -> String {
+/// Forecast (ov4): the day's hazards as a Gantt — one row per
+/// triangle, a 06->04 axis, coloured bars per span. Empty when the day
+/// had no area events — the section stays out of the way.
+pub fn render_forecast(msgs: &[shared::messages::GameMessage]) -> String {
     let rows = forecast_rows(msgs);
-    if rows.is_empty() || areas.is_empty() {
+    if rows.is_empty() {
         return String::new();
     }
-    let layout: Vec<(String, String, areas::hex::Axial)> = areas
-        .iter()
-        .filter_map(|a| {
-            let id = a.area?;
-            let ax = a.axial.unwrap_or_else(|| areas::location::area_axial(id));
-            let name = if a.name.is_empty() {
-                id.to_string()
-            } else {
-                a.name.clone()
-            };
-            Some((id.to_string(), name, ax))
-        })
-        .collect();
-    let svg = forecast_svg(&rows, &layout);
-    let lis: Vec<String> = rows
-        .iter()
-        .map(|r| format!("<li>{}</li>", html_escape(&forecast_line(r))))
-        .collect();
     format!(
-        "<section class=\"digest-forecast\"><header><h3>Forecast</h3></header>{}<ul>{}</ul></section>",
-        svg,
-        lis.join("")
+        "<section class=\"digest-forecast\"><header><h3>Forecast</h3></header>{}</section>",
+        forecast_gantt(&rows)
     )
 }
 
@@ -4184,40 +4152,55 @@ mod day_summary_card_tests {
     }
 
     #[test]
-    fn forecast_svg_marks_wedges_and_tooltips_the_line() {
+    fn forecast_gantt_draws_rows_bars_and_overlapping_lanes() {
         use shared::messages::{AreaEventKind, AreaRef, MessagePayload, Phase};
         let hub = AreaRef {
             identifier: "a1".into(),
             name: "Hub".into(),
         };
-        let msgs = vec![GameMessage::new(
-            shared::messages::MessageSource::Game("g".into()),
-            2,
-            "04".parse::<Phase>().unwrap(),
-            1,
-            0,
-            "game:g".into(),
-            String::new(),
-            MessagePayload::AreaEvent {
-                area: hub,
-                kind: AreaEventKind::Hazard,
-                event_name: "wildfire".into(),
-                triangle: Some(3),
-                description: String::new(),
-            },
-        )];
-        let rows = forecast_rows(&msgs);
-        let layout = vec![(
-            "a1".to_string(),
-            "Hub".to_string(),
-            areas::hex::Axial::new(0, 0),
-        )];
-        let svg = forecast_svg(&rows, &layout);
-        assert!(svg.contains("forecast-map"), "{svg}");
-        assert!(svg.contains("fc-wedge-hit"), "{svg}");
-        assert!(svg.contains("Wildfire from 04"), "{svg}");
-        assert!(svg.contains("Hub"), "{svg}");
-        assert!(svg.contains("viewBox"), "{svg}");
+        let mk = |phase: &str, triangle: Option<u8>, name: &str, kind: AreaEventKind| {
+            GameMessage::new(
+                shared::messages::MessageSource::Game("g".into()),
+                2,
+                phase.parse::<Phase>().unwrap(),
+                1,
+                0,
+                "game:g".into(),
+                String::new(),
+                MessagePayload::AreaEvent {
+                    area: hub.clone(),
+                    kind,
+                    event_name: name.into(),
+                    triangle,
+                    description: String::new(),
+                },
+            )
+        };
+        let msgs = vec![
+            mk("12", Some(3), "wildfire", AreaEventKind::Fire),
+            mk("10", Some(3), "heatwave", AreaEventKind::Hazard),
+            mk("14", Some(3), "heatwave", AreaEventKind::Hazard),
+            mk("04", None, "flood", AreaEventKind::Flood),
+        ];
+        let html = forecast_gantt(&forecast_rows(&msgs));
+        // one row per triangle, label beside the track
+        assert!(html.contains("gantt-row"), "{html}");
+        assert!(html.contains("Hub, Triangle 3"), "{html}");
+        assert!(html.contains(">Hub</div>"), "{html}");
+        // axis runs 06..04
+        assert!(html.contains(">06<") && html.contains(">04<"), "{html}");
+        // coloured bars carry the label chip and the full line as tooltip
+        assert!(html.contains("fc-fire"), "{html}");
+        assert!(html.contains("fc-hazard"), "{html}");
+        assert!(html.contains("gantt-bar-name\">Wildfire<"), "{html}");
+        assert!(
+            html.contains("title=\"Hub, Triangle 3: Heatwave from 10 to 14\""),
+            "{html}"
+        );
+        // heatwave (10..14) sits under wildfire (12) -> second lane;
+        // the area-wide flood row is its own row with one lane
+        assert_eq!(html.matches("gantt-lane").count(), 3, "{html}");
+        assert!(html.contains("left:16.67%;width:25.00%"), "{html}");
     }
 
     #[test]

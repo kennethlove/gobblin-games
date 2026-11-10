@@ -1251,8 +1251,7 @@ pub async fn timeline_handler(
 
     // Forecast (ov4): arena map + the day's hazard spans, first thing
     // in the digest. Empty string when the day had no area events.
-    let forecast_html =
-        game_detail::render_forecast(&day_msgs, &fetch_game_areas(&state, &identifier).await);
+    let forecast_html = game_detail::render_forecast(&day_msgs);
     ctx.insert("forecast_html", &forecast_html);
 
     let rendered = tera_engine::render("timeline.html", &ctx);
