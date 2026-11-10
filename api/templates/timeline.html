@@ -36,6 +36,7 @@
         <div class="digest-head">
           <h2>Day {{ digest_day }} in brief</h2>
         </div>
+        {% if forecast_html is defined and forecast_html %}{{ forecast_html | safe }}{% endif %}
         {{ day_digest_html | safe }}
       </section>
       {% endif %}
