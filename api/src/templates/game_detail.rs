@@ -556,23 +556,48 @@ pub fn render_combat_rows(
 
     let mut html = String::new();
     for (g, _, _) in merge_fight_groups(msgs) {
-        // First-seen order: beat actors and targets, then joiners.
-        let mut fighters: Vec<(String, String)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        for m in g.beats.iter().chain(g.joins.iter()) {
-            let refs: Vec<&shared::messages::CharacterRef> = match &m.payload {
-                MessagePayload::CombatBeat(b) => {
-                    std::iter::once(&b.actor).chain(b.target.iter()).collect()
-                }
-                MessagePayload::CombatJoined { character, .. } => vec![character],
-                _ => Vec::new(),
-            };
-            for c in refs {
-                let id = c.identifier.to_string();
-                if seen.insert(id.clone()) {
-                    fighters.push((id, c.name.clone()));
+        // Sides: joiners carry their side; a fighter without a join rides its
+        // first beat's role — actor seeds side-1, target seeds side-2.
+        let mut side1: Vec<(String, String)> = Vec::new();
+        let mut side2: Vec<(String, String)> = Vec::new();
+        let mut placed: HashSet<String> = HashSet::new();
+        fn place(
+            side: &mut Vec<(String, String)>,
+            placed: &mut HashSet<String>,
+            c: &shared::messages::CharacterRef,
+        ) {
+            let id = c.identifier.to_string();
+            if placed.insert(id.clone()) {
+                side.push((id, c.name.clone()));
+            }
+        }
+        for m in &g.joins {
+            if let MessagePayload::CombatJoined {
+                side, character, ..
+            } = &m.payload
+            {
+                if side == "side-1" {
+                    place(&mut side1, &mut placed, character);
+                } else {
+                    place(&mut side2, &mut placed, character);
                 }
             }
+        }
+        for m in &g.beats {
+            if let MessagePayload::CombatBeat(b) = &m.payload {
+                if !placed.contains(&b.actor.identifier.to_string()) {
+                    place(&mut side1, &mut placed, &b.actor);
+                }
+                if let Some(t) = &b.target
+                    && !placed.contains(&t.identifier.to_string())
+                {
+                    place(&mut side2, &mut placed, t);
+                }
+            }
+        }
+        let fighters: Vec<&(String, String)> = side1.iter().chain(side2.iter()).collect();
+        if fighters.is_empty() {
+            continue;
         }
         // Winners from the result; the dead from the kills inside the merged
         // span plus the outcome messages trailing it.
@@ -602,10 +627,13 @@ pub fn render_combat_rows(
             format!("{first}–{last}")
         };
 
+        // Whole-fight verdict, only when the fight actually concluded.
+        let outcome = g.result.map(|_| fight_result_text(g.result));
+
         html.push_str("<div class=\"combat-row\">");
         html.push_str(&format!("<span class=\"combat-time\">{time}</span>"));
         html.push_str("<span class=\"combat-fighters\">");
-        for (id, name) in &fighters {
+        let fighter_html = |(id, name): &(String, String)| -> String {
             let src = avatars
                 .get(id)
                 .cloned()
@@ -617,11 +645,30 @@ pub fn render_combat_rows(
             if dead.contains(id) {
                 class.push_str(" is-dead");
             }
-            html.push_str(&format!(
+            format!(
                 "<span class=\"{class}\"><img class=\"combat-avatar\" src=\"{src}\" alt=\"\">{name}</span>"
-            ));
+            )
+        };
+        if side2.is_empty() {
+            for f in &side1 {
+                html.push_str(&fighter_html(f));
+            }
+        } else {
+            html.push_str("<span class=\"combat-side\">");
+            for f in &side1 {
+                html.push_str(&fighter_html(f));
+            }
+            html.push_str("</span><span class=\"combat-vs\">vs</span><span class=\"combat-side\">");
+            for f in &side2 {
+                html.push_str(&fighter_html(f));
+            }
+            html.push_str("</span>");
         }
-        html.push_str("</span></div>");
+        html.push_str("</span>");
+        if let Some(o) = outcome {
+            html.push_str(&format!("<span class=\"combat-outcome\">{o}</span>"));
+        }
+        html.push_str("</div>");
     }
     html
 }
@@ -3941,6 +3988,46 @@ mod day_summary_card_tests {
         // A day without fights renders no section body.
         msgs.clear();
         assert_eq!(render_combat_rows(&msgs, &avatars), "");
+    }
+
+    /// Fighters group into their sides (joiners carry the side, stragglers
+    /// take their first beat's role), and the row states the whole-fight
+    /// verdict — but only when the fight actually concluded.
+    #[test]
+    fn combat_rows_group_fighters_into_sides_and_carry_the_outcome() {
+        let msgs = vec![
+            beat(1, "Alice", "Bob", swing_miss(), true),
+            joined(1, "Chaz", "side-1"),
+            joined(1, "Drew", "side-2"),
+            ended(shared::combat_beat::CombatResult::Victory {
+                victors: vec![cref("Alice"), cref("Chaz")],
+            }),
+        ];
+        let html = render_combat_rows(&msgs, &std::collections::HashMap::new());
+        let sides: Vec<&str> = html
+            .split("combat-side\">")
+            .skip(1)
+            .map(|s| s.split("</span>").next().unwrap())
+            .collect();
+        assert_eq!(sides.len(), 2, "{html}");
+        assert!(
+            sides[0].contains("Alice") && sides[0].contains("Chaz"),
+            "{html}"
+        );
+        assert!(
+            sides[1].contains("Bob") && sides[1].contains("Drew"),
+            "{html}"
+        );
+        assert!(html.contains("combat-vs"), "{html}");
+        assert!(html.contains("combat-outcome"), "{html}");
+        assert!(html.contains("win the fight"), "{html}");
+        assert_eq!(html.matches("is-winner").count(), 2, "{html}");
+
+        // An unclosed fight shows its fighters and no verdict.
+        let open = vec![beat(1, "Alice", "Bob", swing_miss(), true)];
+        let html = render_combat_rows(&open, &std::collections::HashMap::new());
+        assert!(html.contains("combat-fighter"), "{html}");
+        assert!(!html.contains("combat-outcome"), "{html}");
     }
 
     #[test]
