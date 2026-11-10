@@ -840,7 +840,7 @@ fn deaths_item(
             if m.content.trim().is_empty() {
                 fallback
             } else {
-                m.content.trim().to_string()
+                humanize(&m.content)
             }
         };
         match &m.payload {
@@ -885,6 +885,96 @@ fn line_or(content: &str, fallback: impl FnOnce() -> String) -> String {
     } else {
         text.to_string()
     }
+}
+
+/// Affliction ids as the engine writes them (snake ids) -> the noun the
+/// summary says out loud ("dehydrated" -> "dehydration").
+fn affliction_noun(id: &str) -> String {
+    match id {
+        "wounded" => "wound".to_string(),
+        "infected" => "infection".to_string(),
+        "missing_arm" => "missing arm".to_string(),
+        "missing_leg" => "missing leg".to_string(),
+        "broken_bone" => "broken bone".to_string(),
+        "starving" => "starvation".to_string(),
+        "dehydrated" => "dehydration".to_string(),
+        "overheated" => "overheating".to_string(),
+        "poisoned" => "poisoning".to_string(),
+        "electrocuted" => "electrocution".to_string(),
+        "trapped" => "entrapment".to_string(),
+        other => other.replace('_', " "),
+    }
+}
+
+/// Health line for the summary, reworded from the engine's raw message:
+/// "dehydrated worsened: moderate -> severe" reads as "dehydration becomes
+/// severe", a cascade into infected as "wound got infected". Returns None
+/// for payloads without a rewording (the caller falls back to the
+/// humanized raw line); needs the content's name prefix.
+fn health_line(payload: &shared::messages::MessagePayload, content: &str) -> Option<String> {
+    use shared::messages::MessagePayload;
+    let name = content.split_once("'s ").map(|(n, _)| n)?;
+    match payload {
+        MessagePayload::AfflictionProgressed {
+            affliction,
+            to_severity,
+            ..
+        } => Some(format!(
+            "{}'s {} becomes {}.",
+            name,
+            affliction_noun(affliction),
+            to_severity
+        )),
+        MessagePayload::AfflictionCascaded {
+            from_affliction,
+            to_affliction,
+            ..
+        } => Some(if to_affliction == "infected" {
+            format!(
+                "{}'s {} got infected.",
+                name,
+                affliction_noun(from_affliction)
+            )
+        } else {
+            format!(
+                "{}'s {} becomes {}.",
+                name,
+                affliction_noun(from_affliction),
+                affliction_noun(to_affliction)
+            )
+        }),
+        _ => None,
+    }
+}
+
+/// Strip the engine's debug brackets ("[Moderate severity, rolled 4]")
+/// and behind-the-scenes parentheticals ("form an alliance (loyal).")
+/// from a line shown in the digest. The feed keeps the raw text — this
+/// is display-only; those suffixes become debug logs eventually.
+fn humanize(text: &str) -> String {
+    let t = text.trim();
+    // One trailing "(tag)." or "(tag)" — keep the sentence, drop the tag.
+    if let Some(i) = t.rfind(" (").filter(|&i| {
+        let tail = &t[i + 1..];
+        tail.starts_with('(') && (tail.ends_with(')') || tail.ends_with(")."))
+    }) {
+        let base = t[..i].trim_end();
+        return if t[i..].ends_with('.') {
+            format!("{base}.")
+        } else {
+            base.to_string()
+        };
+    }
+    // Debug brackets ride death lines and the like until they are logs.
+    let bracket = if t.ends_with(']') {
+        t.rfind(" [")
+    } else {
+        None
+    };
+    if let Some(i) = bracket {
+        return t[..i].trim_end().to_string();
+    }
+    t.to_string()
 }
 
 /// Compress a day's message stream into digest rows (target: <=20 for a
@@ -993,6 +1083,7 @@ fn coarse_area_noun(kind: shared::messages::AreaEventKind) -> String {
 enum Section {
     Movement,
     Injuries,
+    Health,
     Social,
     Elsewhere,
 }
@@ -1058,6 +1149,7 @@ fn day_digest_items(
         Area,
         Movement,
         Injuries,
+        Health,
         Social,
         Other,
     }
@@ -1233,6 +1325,12 @@ fn day_digest_items(
             | MessagePayload::AllianceDissolved { .. }
             | MessagePayload::BetrayalTriggered { .. }
             | MessagePayload::TrustShockBreak { .. } => Some(Bucket::Social),
+            // The day's health story: wounds turning, afflictions deepening.
+            MessagePayload::AfflictionProgressed { .. }
+            | MessagePayload::AfflictionCascaded { .. }
+            | MessagePayload::AfflictionAcquired { .. }
+            | MessagePayload::WoundInfected { .. }
+            | MessagePayload::WoundHealed { .. } => Some(Bucket::Health),
             // Everything else — loot, the rest.
             _ => Some(Bucket::Other),
         };
@@ -1298,7 +1396,7 @@ fn day_digest_items(
                                         _ => String::new(),
                                     }
                                 } else {
-                                    m.content.trim().to_string()
+                                    humanize(&m.content)
                                 }
                             })
                             .filter(|l| !l.is_empty())
@@ -1347,10 +1445,11 @@ fn day_digest_items(
                     section: match bucket {
                         Bucket::Movement => Section::Movement,
                         Bucket::Injuries => Section::Injuries,
+                        Bucket::Health => Section::Health,
                         Bucket::Social => Section::Social,
                         _ => Section::Elsewhere,
                     },
-                    text: text.to_string(),
+                    text: health_line(&m.payload, text).unwrap_or_else(|| humanize(text)),
                     dest,
                     who,
                     avatars,
@@ -1565,6 +1664,7 @@ pub fn render_day_summary(
     let mut deaths: Vec<DigestItem> = Vec::new();
     let mut moves: Vec<DigestItem> = Vec::new();
     let mut injuries: Vec<DigestItem> = Vec::new();
+    let mut health: Vec<DigestItem> = Vec::new();
     let mut social: Vec<DigestItem> = Vec::new();
     let mut elsewhere: Vec<DigestItem> = Vec::new();
     for (_, item) in day_digest_items(msgs, avatars) {
@@ -1575,8 +1675,9 @@ pub fn render_day_summary(
             DigestItem::Lines { lines, .. } => match lines.first().map(|l| l.section) {
                 Some(Section::Movement) => 3,
                 Some(Section::Injuries) => 4,
-                Some(Section::Social) => 5,
-                _ => 6,
+                Some(Section::Health) => 5,
+                Some(Section::Social) => 6,
+                _ => 7,
             },
         };
         match rank {
@@ -1585,7 +1686,8 @@ pub fn render_day_summary(
             2 => deaths.push(item),
             3 => moves.push(item),
             4 => injuries.push(item),
-            5 => social.push(item),
+            5 => health.push(item),
+            6 => social.push(item),
             _ => elsewhere.push(item),
         }
     }
@@ -1741,6 +1843,7 @@ pub fn render_day_summary(
 
     for (title, class, items) in [
         ("Injuries", "digest-injuries", injuries),
+        ("Health", "digest-health", health),
         ("Social", "digest-social", social),
         ("Elsewhere", "digest-else", elsewhere),
     ] {
@@ -1811,37 +1914,37 @@ fn fight_item(
                 character, item, ..
             } => {
                 join(character, &mut people);
-                loot.push(line_or(&m.content, || {
+                loot.push(humanize(&line_or(&m.content, || {
                     format!("{} takes {}.", character.name, item.name)
-                }));
+                })));
             }
             MessagePayload::ItemUsed { character, item } => {
                 join(character, &mut people);
-                loot.push(line_or(&m.content, || {
+                loot.push(humanize(&line_or(&m.content, || {
                     format!("{} uses {}.", character.name, item.name)
-                }));
+                })));
             }
             MessagePayload::ItemDropped {
                 character, item, ..
             } => {
                 join(character, &mut people);
-                loot.push(line_or(&m.content, || {
+                loot.push(humanize(&line_or(&m.content, || {
                     format!("{} drops {}.", character.name, item.name)
-                }));
+                })));
             }
             MessagePayload::PatronGift {
                 recipient, item, ..
             } => {
                 join(recipient, &mut people);
-                loot.push(line_or(&m.content, || {
+                loot.push(humanize(&line_or(&m.content, || {
                     format!("{} receives {}.", recipient.name, item.name)
-                }));
+                })));
             }
             // The engine's flee narration falls back to SanityBreak; quote
             // it with the fight, skip empty content.
             MessagePayload::SanityBreak { character } if !m.content.trim().is_empty() => {
                 join(character, &mut people);
-                notes.push(m.content.trim().to_string());
+                notes.push(humanize(&m.content));
             }
             _ => {}
         }
@@ -3122,6 +3225,84 @@ mod day_summary_card_tests {
         assert!(
             lines.iter().any(|l| l.contains("dies from the drought")),
             "{lines:?}"
+        );
+    }
+
+    /// Health events reword to plain speech; debug brackets and
+    /// behind-the-scenes parens never reach the summary.
+    #[test]
+    fn render_day_summary_rewords_health_and_strips_debug_chaff() {
+        let msgs = vec![
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                10,
+                "game:g".into(),
+                "Hiss on the Lantern's dehydrated worsened: moderate → severe.".into(),
+                MessagePayload::AfflictionProgressed {
+                    character_id: "c1".into(),
+                    affliction: "dehydrated".into(),
+                    from_severity: "moderate".into(),
+                    to_severity: "severe".into(),
+                },
+            ),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                11,
+                "game:g".into(),
+                "Twitch's wounded cascaded into infected.".into(),
+                MessagePayload::AfflictionCascaded {
+                    character_id: "c2".into(),
+                    from_affliction: "wounded".into(),
+                    to_affliction: "infected".into(),
+                },
+            ),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                12,
+                "game:g".into(),
+                "Alice and Bob form an alliance (loyal).".into(),
+                MessagePayload::AllianceFormed {
+                    members: vec![cref("Alice"), cref("Bob")],
+                },
+            ),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                13,
+                "game:g".into(),
+                "Ticks of the Mud dies from the flood [Moderate severity, rolled 4]".into(),
+                MessagePayload::CharacterKilled {
+                    victim: cref("Ticks of the Mud"),
+                    killer: None,
+                    cause: shared::afflictions::DeathCause::Drowning,
+                },
+            ),
+        ];
+
+        let html = render_day_summary(&msgs, &std::collections::HashMap::new());
+        assert!(html.contains("<h3>Health</h3>"), "{html}");
+        assert!(
+            html.contains("Hiss on the Lantern's dehydration becomes severe."),
+            "{html}"
+        );
+        assert!(html.contains("Twitch's wound got infected."), "{html}");
+        assert!(html.contains("Alice and Bob form an alliance."), "{html}");
+        assert!(!html.contains("(loyal)"), "{html}");
+        assert!(!html.contains("[Moderate severity"), "{html}");
+        assert!(
+            html.contains("Ticks of the Mud dies from the flood"),
+            "{html}"
         );
     }
 
