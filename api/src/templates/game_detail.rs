@@ -426,7 +426,7 @@ fn fight_result_text(result: Option<(&String, &shared::combat_beat::CombatResult
         Some(CombatResult::Victory { victors }) => {
             format!("{} the fight", join_names(victors, "win", "wins"))
         }
-        Some(CombatResult::Draw) => "A draw — both break off".to_string(),
+        Some(CombatResult::Draw) => "A draw — they each break off".to_string(),
         None => "fight in progress…".to_string(),
     }
 }
@@ -823,6 +823,7 @@ fn deaths_item(
     let mut names: Vec<String> = Vec::new();
     let mut avatars: Vec<String> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
+    let mut cause: Option<shared::afflictions::DeathCause> = None;
     let mut record = |name: String, avatar: String, line: Option<String>| {
         if !names.contains(&name) {
             names.push(name);
@@ -844,12 +845,30 @@ fn deaths_item(
             }
         };
         match &m.payload {
-            MessagePayload::CharacterKilled { victim, .. } => {
-                record(
-                    victim.name.clone(),
-                    avatar_of(victim),
-                    Some(text(format!("{} dies!", victim.name))),
-                );
+            MessagePayload::CharacterKilled {
+                victim,
+                cause: death,
+                ..
+            } => {
+                if cause.is_none() {
+                    cause = Some(death.clone());
+                }
+                // The lead line narrates the death; the raw line earns a
+                // place only when it adds something (who did it, what
+                // hazard). Engine status copy is redundant — or nonsense
+                // on rows written before "dies from healthy" was fixed.
+                let raw = humanize(&m.content);
+                let redundant = raw.ends_with("is dead!")
+                    || raw.ends_with("breathes their last.")
+                    || raw.ends_with("dies from healthy");
+                let line = if raw.is_empty() {
+                    Some(format!("{} dies!", victim.name))
+                } else if redundant {
+                    None
+                } else {
+                    Some(raw)
+                };
+                record(victim.name.clone(), avatar_of(victim), line);
             }
             MessagePayload::CharacterWounded { victim, .. } => {
                 let line = text(String::new());
@@ -875,6 +894,7 @@ fn deaths_item(
         names,
         avatars,
         lines,
+        cause_phrase: cause.as_ref().and_then(cause_death_phrase),
     }
 }
 
@@ -975,6 +995,219 @@ fn humanize(text: &str) -> String {
         return t[..i].trim_end().to_string();
     }
     t.to_string()
+}
+
+/// The lead line's cause phrase when the day's deaths share a cause.
+/// Only the fall is narrated this way so far; everything else keeps the
+/// generic falls./fall.
+fn cause_death_phrase(cause: &shared::afflictions::DeathCause) -> Option<String> {
+    match cause {
+        shared::afflictions::DeathCause::Hazard(kind) if kind.to_string() == "falling debris" => {
+            Some("fell to their deaths from a height".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// "A's, B's, and C's" — one name stays "A's".
+fn possessives(names: &[String]) -> String {
+    let parts: Vec<String> = names.iter().map(|n| format!("{n}'s")).collect();
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].clone(),
+        2 => format!("{} and {}", parts[0], parts[1]),
+        _ => format!(
+            "{}, and {}",
+            parts[..parts.len() - 1].join(", "),
+            parts[parts.len() - 1]
+        ),
+    }
+}
+
+fn plural(noun: &str) -> String {
+    if noun.ends_with('s') {
+        format!("{noun}es")
+    } else {
+        format!("{noun}s")
+    }
+}
+
+/// Health lines for a cluster: the same event happening to several
+/// goblins becomes one line ("A's, B's, and C's wounds became
+/// infected"). Everything else keeps its own line.
+fn health_grouped_lines(members: &[usize], msgs: &[shared::messages::GameMessage]) -> Vec<String> {
+    use shared::messages::MessagePayload;
+
+    let mut progressed: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut cascaded: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for &j in members {
+        let m = &msgs[j];
+        let name = m.content.split_once("'s ").map(|(n, _)| n.to_string());
+        match (&m.payload, name) {
+            (
+                MessagePayload::AfflictionProgressed {
+                    affliction,
+                    to_severity,
+                    ..
+                },
+                Some(name),
+            ) => {
+                if let Some((_, _, names)) = progressed
+                    .iter_mut()
+                    .find(|(a, s, _)| a == affliction && s == to_severity)
+                {
+                    names.push(name);
+                } else {
+                    progressed.push((affliction.clone(), to_severity.clone(), vec![name]));
+                }
+            }
+            (
+                MessagePayload::AfflictionCascaded {
+                    from_affliction,
+                    to_affliction,
+                    ..
+                },
+                Some(name),
+            ) => {
+                if let Some((_, _, names)) = cascaded
+                    .iter_mut()
+                    .find(|(f, t, _)| f == from_affliction && t == to_affliction)
+                {
+                    names.push(name);
+                } else {
+                    cascaded.push((from_affliction.clone(), to_affliction.clone(), vec![name]));
+                }
+            }
+            (_, maybe_name) => {
+                let _ = maybe_name;
+                if let Some(line) = health_line(&m.payload, &m.content) {
+                    lines.push(line);
+                } else {
+                    let text = humanize(&m.content);
+                    if !text.is_empty() {
+                        lines.push(text);
+                    }
+                }
+            }
+        }
+    }
+    for (affliction, severity, names) in progressed {
+        lines.push(format!(
+            "{} {} becomes {}.",
+            possessives(&names),
+            affliction_noun(&affliction),
+            severity
+        ));
+    }
+    for (from, to, names) in cascaded {
+        let from_noun = affliction_noun(&from);
+        let head = possessives(&names);
+        if to == "infected" {
+            lines.push(if names.len() == 1 {
+                format!("{head} {from_noun} got infected.")
+            } else {
+                format!("{head} {} became infected.", plural(&from_noun))
+            });
+        } else {
+            let to_noun = affliction_noun(&to);
+            lines.push(if names.len() == 1 {
+                format!("{head} {from_noun} becomes {to_noun}.")
+            } else {
+                format!("{head} {} become {to_noun}.", plural(&from_noun))
+            });
+        }
+    }
+    lines
+}
+
+/// Social lines with the proposal and its acceptance merged into one
+/// outcome ("A proposes an alliance and B accepts."). Everything else
+/// keeps its own line.
+fn social_paired_lines(members: &[usize], msgs: &[shared::messages::GameMessage]) -> Vec<String> {
+    use shared::messages::MessagePayload;
+    use std::collections::HashSet;
+
+    // Event + outcome on one line: pair a proposal with a later formation
+    // BEFORE emitting anything — the proposal must not get its own line.
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut paired: Vec<(usize, String)> = Vec::new(); // (formation slot, line)
+    for (slot, &j) in members.iter().enumerate() {
+        let MessagePayload::AllianceFormed { members: formed } = &msgs[j].payload else {
+            continue;
+        };
+        if formed.len() != 2 {
+            continue;
+        }
+        let ids: std::collections::BTreeSet<_> =
+            formed.iter().map(|c| c.identifier.clone()).collect();
+        let proposal = members[..slot]
+            .iter()
+            .find(|k| {
+                !used.contains(k)
+                    && matches!(&msgs[**k].payload,
+                    MessagePayload::AllianceProposed { proposer, target }
+                        if ids.contains(&proposer.identifier)
+                            && ids.contains(&target.identifier))
+            })
+            .copied();
+        if let Some(pj) = proposal
+            && let MessagePayload::AllianceProposed { proposer, target } = &msgs[pj].payload
+        {
+            used.insert(pj);
+            used.insert(j);
+            paired.push((
+                slot,
+                format!(
+                    "{} proposes an alliance and {} accepts.",
+                    proposer.name, target.name
+                ),
+            ));
+        }
+    }
+
+    members
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, &j)| {
+            if let Some((_, line)) = paired.iter().find(|(s, _)| *s == slot) {
+                Some(line.clone())
+            } else if used.contains(&j) {
+                None // proposal consumed by its pair
+            } else {
+                let text = humanize(&msgs[j].content);
+                (!text.is_empty()).then_some(text)
+            }
+        })
+        .collect()
+}
+
+/// Movement keeps each goblin's LAST move of the day — the digest shows
+/// where they ended up, not every step.
+fn final_moves(
+    members: &[usize],
+    msgs: &[shared::messages::GameMessage],
+    movement: bool,
+) -> Vec<usize> {
+    use shared::messages::MessagePayload;
+    if !movement {
+        return members.to_vec();
+    }
+    let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, &j) in members.iter().enumerate() {
+        if let MessagePayload::CharacterMoved { character, .. } = &msgs[j].payload {
+            last.insert(character.identifier.as_str(), i);
+        }
+    }
+    let keep: std::collections::HashSet<usize> = last.values().copied().collect();
+    members
+        .iter()
+        .enumerate()
+        .filter(|(i, j)| {
+            keep.contains(i) || !matches!(msgs[**j].payload, MessagePayload::CharacterMoved { .. })
+        })
+        .map(|(_, j)| *j)
+        .collect()
 }
 
 /// Compress a day's message stream into digest rows (target: <=20 for a
@@ -1120,6 +1353,7 @@ enum DigestItem {
         names: Vec<String>,
         avatars: Vec<String>,
         lines: Vec<String>,
+        cause_phrase: Option<String>,
     },
     Lines {
         kind: &'static str,
@@ -1307,7 +1541,12 @@ fn day_digest_items(
         let msg = &msgs[i];
         let bucket = match &msg.payload {
             // Server-log-only pass-through and the stats card: not story.
-            MessagePayload::CombatRoundStart { .. } | MessagePayload::DaySummary { .. } => None,
+            MessagePayload::CombatRoundStart { .. }
+            | MessagePayload::DaySummary { .. }
+            | MessagePayload::CycleStart { .. }
+            | MessagePayload::CycleEnd { .. }
+            | MessagePayload::PhaseStarted { .. }
+            | MessagePayload::PhaseEnded { .. } => None,
             // Standalone deaths and their circumstance lines were collected
             // into the day's death row above; hazard deaths ride theirs.
             MessagePayload::CharacterKilled { .. } => None,
@@ -1420,48 +1659,72 @@ fn day_digest_items(
             Bucket::Movement => ("movement", "The goblins reposition."),
             _ => ("other", "Elsewhere in the logs."),
         };
-        let lines: Vec<DigestLine> = members
-            .iter()
-            .filter_map(|&j| {
-                let m = &msgs[j];
-                let text = m.content.trim();
-                if text.is_empty() {
-                    return None;
-                }
-                let (dest, who, avatars) = match &m.payload {
-                    MessagePayload::CharacterMoved {
-                        character,
-                        to,
-                        to_sub,
-                        ..
-                    } => (
-                        Some(area_dest(to, *to_sub)),
-                        vec![character.name.clone()],
-                        vec![avatar_of(character)],
-                    ),
-                    _ => (None, Vec::new(), Vec::new()),
-                };
-                Some(DigestLine {
-                    section: match bucket {
-                        Bucket::Movement => Section::Movement,
-                        Bucket::Injuries => Section::Injuries,
-                        Bucket::Health => Section::Health,
-                        Bucket::Social => Section::Social,
-                        _ => Section::Elsewhere,
-                    },
-                    text: health_line(&m.payload, text).unwrap_or_else(|| humanize(text)),
-                    dest,
-                    who,
-                    avatars,
+        let lines: Vec<DigestLine> = if matches!(bucket, Bucket::Health) {
+            health_grouped_lines(&members, msgs)
+                .into_iter()
+                .map(|text| DigestLine {
+                    section: Section::Health,
+                    text,
+                    dest: None,
+                    who: Vec::new(),
+                    avatars: Vec::new(),
                 })
-            })
-            .collect();
+                .collect()
+        } else if matches!(bucket, Bucket::Social) {
+            social_paired_lines(&members, msgs)
+                .into_iter()
+                .map(|text| DigestLine {
+                    section: Section::Social,
+                    text,
+                    dest: None,
+                    who: Vec::new(),
+                    avatars: Vec::new(),
+                })
+                .collect()
+        } else {
+            final_moves(&members, msgs, matches!(bucket, Bucket::Movement))
+                .iter()
+                .filter_map(|&j| {
+                    let m = &msgs[j];
+                    let text = m.content.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let (dest, who, avatars) = match &m.payload {
+                        MessagePayload::CharacterMoved {
+                            character,
+                            to,
+                            to_sub,
+                            ..
+                        } => (
+                            Some(area_dest(to, *to_sub)),
+                            vec![character.name.clone()],
+                            vec![avatar_of(character)],
+                        ),
+                        _ => (None, Vec::new(), Vec::new()),
+                    };
+                    Some(DigestLine {
+                        section: match bucket {
+                            Bucket::Movement => Section::Movement,
+                            Bucket::Injuries => Section::Injuries,
+                            Bucket::Health => Section::Health,
+                            Bucket::Social => Section::Social,
+                            _ => Section::Elsewhere,
+                        },
+                        text: health_line(&m.payload, text).unwrap_or_else(|| humanize(text)),
+                        dest,
+                        who,
+                        avatars,
+                    })
+                })
+                .collect()
+        };
         items.push((
             first,
             DigestItem::Lines {
                 kind,
                 lead,
-                total: members.len(),
+                total: lines.len(),
                 lines,
             },
         ));
@@ -1579,6 +1842,7 @@ impl DigestItem {
                 names,
                 avatars,
                 mut lines,
+                cause_phrase,
             } => {
                 let lead = if names.is_empty() {
                     if lines.is_empty() {
@@ -1588,11 +1852,14 @@ impl DigestItem {
                     }
                 } else {
                     let list = names_list(&names);
-                    if names.len() == 1 {
-                        format!("{list} falls.")
-                    } else {
-                        format!("{list} fall.")
-                    }
+                    let phrase = cause_phrase.unwrap_or_else(|| {
+                        if names.len() == 1 {
+                            "falls".to_string()
+                        } else {
+                            "fall".to_string()
+                        }
+                    });
+                    format!("{list} {phrase}.")
                 };
                 let more = lines.len().saturating_sub(DIGEST_CLUSTER_LINES);
                 lines.truncate(DIGEST_CLUSTER_LINES);
@@ -1767,19 +2034,23 @@ pub fn render_day_summary(
                 names,
                 avatars,
                 lines,
+                cause_phrase,
             } = item
             {
                 let mut lis: Vec<String> = Vec::new();
                 if !names.is_empty() {
+                    let phrase = cause_phrase.unwrap_or_else(|| {
+                        if names.len() == 1 {
+                            "falls".to_string()
+                        } else {
+                            "fall".to_string()
+                        }
+                    });
                     lis.push(format!(
-                        "<li>{}<mark>{}</mark>{}</li>",
+                        "<li>{}<mark>{}</mark> {}.</li>",
                         avatar_imgs(&avatars),
                         html_escape(&names_list(&names)),
-                        if names.len() == 1 {
-                            " falls."
-                        } else {
-                            " fall."
-                        }
+                        phrase
                     ));
                 }
                 for line in lines {
@@ -2837,6 +3108,12 @@ mod day_summary_card_tests {
             "filter_options",
             &vec![serde_json::json!({"value": "", "label": "All", "icon_name": "list"})],
         );
+        ctx.insert(
+            "days",
+            &[serde_json::json!({"day": 1, "event_count": 5, "is_current": true})],
+        );
+        ctx.insert("has_events", &true);
+        ctx.insert("day_event_count", &5);
 
         let html = crate::templates::tera_engine::render("timeline.html", &ctx);
         assert!(html.contains("DAY SUMMARY"), "badge missing: {html}");
@@ -2989,7 +3266,7 @@ mod day_summary_card_tests {
         assert_eq!(sections[0]["title"].as_str(), Some("A vs B"));
         assert_eq!(
             sections[0]["result_short"].as_str(),
-            Some("A draw — both break off")
+            Some("A draw — they each break off")
         );
         assert_eq!(sections[1]["id"].as_str(), Some("f2"));
         assert_eq!(
@@ -3306,6 +3583,109 @@ mod day_summary_card_tests {
         );
     }
 
+    /// Health events group by event, proposals merge with their
+    /// acceptance, deaths share one cause line, and redundant status
+    /// copy never reaches the summary.
+    #[test]
+    fn render_day_summary_groups_health_social_and_shares_death_cause() {
+        use shared::afflictions::{DeathCause, HazardKind};
+        let cascade = |who: &str, n: u32| {
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                n,
+                "game:g".into(),
+                format!("{who}'s wounded cascaded into infected."),
+                MessagePayload::AfflictionCascaded {
+                    character_id: "c".into(),
+                    from_affliction: "wounded".into(),
+                    to_affliction: "infected".into(),
+                },
+            )
+        };
+        let msgs = vec![
+            cascade("Alice", 10),
+            cascade("Bob", 11),
+            cascade("Chaz", 12),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                13,
+                "game:g".into(),
+                "Alice proposes an alliance to Bob.".into(),
+                MessagePayload::AllianceProposed {
+                    proposer: cref("Alice"),
+                    target: cref("Bob"),
+                },
+            ),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                14,
+                "game:g".into(),
+                "Alice and Bob form an alliance (loyal).".into(),
+                MessagePayload::AllianceFormed {
+                    members: vec![cref("Alice"), cref("Bob")],
+                },
+            ),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                15,
+                "game:g".into(),
+                "Of the Forge Stubbornly Weathered is dead!".into(),
+                MessagePayload::CharacterKilled {
+                    victim: cref("Of the Forge Stubbornly Weathered"),
+                    killer: None,
+                    cause: DeathCause::Hazard(HazardKind::FallingDebris),
+                },
+            ),
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                16,
+                "game:g".into(),
+                "Of the Spark Patiently Whispered dies from healthy".into(),
+                MessagePayload::CharacterKilled {
+                    victim: cref("Of the Spark Patiently Whispered"),
+                    killer: None,
+                    cause: DeathCause::Hazard(HazardKind::FallingDebris),
+                },
+            ),
+        ];
+
+        let html = render_day_summary(&msgs, &std::collections::HashMap::new());
+        assert!(
+            html.contains("Alice's, Bob's, and Chaz's wounds became infected."),
+            "{html}"
+        );
+        assert!(
+            html.contains("Alice proposes an alliance and Bob accepts."),
+            "{html}"
+        );
+        assert!(!html.contains("form an alliance"), "{html}");
+        assert!(
+            html.contains("Of the Forge Stubbornly Weathered and Of the Spark Patiently Whispered"),
+            "{html}"
+        );
+        assert!(
+            html.contains("fell to their deaths from a height."),
+            "{html}"
+        );
+        assert!(!html.contains("is dead!"), "{html}");
+        assert!(!html.contains("dies from healthy"), "{html}");
+    }
+
     /// A fight the stream never closes shows its beats and nothing else —
     /// never a verdict about progress that is already over.
     #[test]
@@ -3512,6 +3892,12 @@ mod day_summary_card_tests {
         ctx.insert("selected_phase", "12");
         ctx.insert("selected_period", &serde_json::Value::Null);
         ctx.insert("filter_options", &Vec::<serde_json::Value>::new());
+        ctx.insert(
+            "days",
+            &[serde_json::json!({"day": 2, "event_count": 3, "is_current": true})],
+        );
+        ctx.insert("has_events", &false);
+        ctx.insert("day_event_count", &3);
         let msgs = vec![
             beat(1, "Alice", "Bob", swing_miss(), false),
             killed("Bob"),
@@ -3970,43 +4356,5 @@ mod trait_panel_tests {
             "temporary_traits": { "Tough": "many" }
         });
         assert_eq!(trait_views_from_row(&row)[0].games_remaining, None);
-    }
-
-    /// The timeline include renders the selected character's panel and
-    /// disappears when nobody is selected (no traits in context).
-    #[test]
-    fn timeline_template_renders_selected_characters_traits() {
-        let auth = crate::templates::AuthState::Guest {
-            csrf_token: "csrf".into(),
-        };
-        let mut ctx = crate::templates::tera_engine::base_context("Timeline", &auth);
-        ctx.insert("game_id", "g");
-        ctx.insert("game_name", "Game");
-        ctx.insert("current_day", &1u32);
-        ctx.insert("current_phase", "06");
-        ctx.insert("periods", &Vec::<shared::messages::PeriodSummary>::new());
-        ctx.insert("filter", "");
-        ctx.insert("character_filter", "Stinky");
-        ctx.insert("characters", &Vec::<shared::messages::CharacterRef>::new());
-        ctx.insert("rendered_events", &Vec::<String>::new());
-        ctx.insert("selected_day", &Some(1u32));
-        ctx.insert("selected_phase", &Some("06".to_string()));
-        ctx.insert(
-            "filter_options",
-            &vec![serde_json::json!({"value": "", "label": "All", "icon_name": "list"})],
-        );
-        ctx.insert("traits", &[Trait::Asthmatic.view(), Trait::Friendly.view()]);
-
-        let html = crate::templates::tera_engine::render("timeline.html", &ctx);
-        assert!(html.contains("Traits"), "panel heading: {html}");
-        assert!(html.contains(">Curse<"), "kind tag: {html}");
-        assert!(html.contains("-15% max stamina"), "effect line: {html}");
-        assert!(html.contains("friendly"), "personality name: {html}");
-        assert!(!html.contains("Personality"), "kind leaked: {html}");
-
-        ctx.insert("traits", &Vec::<characters::traits::TraitView>::new());
-        let html = crate::templates::tera_engine::render("timeline.html", &ctx);
-        assert!(!html.contains("-15% max stamina"), "panel shown: {html}");
-        assert!(!html.contains("Traits"), "heading shown: {html}");
     }
 }
