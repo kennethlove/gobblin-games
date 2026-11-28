@@ -813,11 +813,11 @@ fn names_list(names: &[String]) -> String {
 
 /// One row for the day's dead: lead from the victims, with the wounds and
 /// hardship lines that accompanied them riding along as detail.
-fn deaths_row(
+fn deaths_item(
     msgs: &[shared::messages::GameMessage],
     members: &[usize],
     avatar_of: &impl Fn(&shared::messages::CharacterRef) -> String,
-) -> serde_json::Value {
+) -> DigestItem {
     use shared::messages::MessagePayload;
 
     let mut names: Vec<String> = Vec::new();
@@ -871,23 +871,11 @@ fn deaths_row(
             _ => {}
         }
     }
-    let lead = if names.is_empty() {
-        if lines.is_empty() {
-            "Elsewhere in the logs.".to_string()
-        } else {
-            lines.remove(0)
-        }
-    } else {
-        let list = names_list(&names);
-        if names.len() == 1 {
-            format!("{list} falls.")
-        } else {
-            format!("{list} fall.")
-        }
-    };
-    let more = lines.len().saturating_sub(DIGEST_CLUSTER_LINES);
-    lines.truncate(DIGEST_CLUSTER_LINES);
-    digest_row("death", avatars, lead, lines, more)
+    DigestItem::Deaths {
+        names,
+        avatars,
+        lines,
+    }
 }
 
 fn line_or(content: &str, fallback: impl FnOnce() -> String) -> String {
@@ -999,10 +987,61 @@ fn coarse_area_noun(kind: shared::messages::AreaEventKind) -> String {
     kind_word(kind).to_lowercase()
 }
 
-pub fn day_digest_rows(
+/// Which narrative section a story line belongs to in the rendered day
+/// summary (art/summary-example.html layout).
+#[derive(PartialEq, Clone, Copy)]
+enum Section {
+    Movement,
+    Injuries,
+    Social,
+    Elsewhere,
+}
+
+/// One member line of a movement/injuries/social/elsewhere cluster.
+struct DigestLine {
+    section: Section,
+    text: String,
+    /// Destination for movement lines ("Sector 5, Triangle 2"), so the
+    /// rendered summary can group everyone who moved to the same place.
+    dest: Option<String>,
+    who: Vec<String>,
+    avatars: Vec<String>,
+}
+
+/// One piece of the day's story, holding EVERYTHING it will say — the
+/// JSON rows projection caps it, the rendered summary never elides.
+enum DigestItem {
+    Area {
+        noun: String,
+        locations: Vec<String>,
+        deaths: Vec<String>,
+    },
+    Fight {
+        people: Vec<String>,
+        avatars: Vec<String>,
+        beats: Vec<(bool, String)>,
+        deaths: Vec<String>,
+        notes: Vec<String>,
+        loot: Vec<String>,
+        verdict: Option<String>,
+    },
+    Deaths {
+        names: Vec<String>,
+        avatars: Vec<String>,
+        lines: Vec<String>,
+    },
+    Lines {
+        kind: &'static str,
+        lead: &'static str,
+        total: usize,
+        lines: Vec<DigestLine>,
+    },
+}
+
+fn day_digest_items(
     msgs: &[shared::messages::GameMessage],
     avatars: &std::collections::HashMap<String, String>,
-) -> Vec<serde_json::Value> {
+) -> Vec<(usize, DigestItem)> {
     use shared::messages::MessagePayload;
     use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -1018,10 +1057,12 @@ pub fn day_digest_rows(
     enum Bucket {
         Area,
         Movement,
+        Injuries,
+        Social,
         Other,
     }
     let mut clusters: Vec<(usize, Bucket, Vec<usize>)> = Vec::new();
-    let mut rows: Vec<(usize, serde_json::Value)> = Vec::new();
+    let mut items: Vec<(usize, DigestItem)> = Vec::new();
 
     // Hazard deaths ride their hazard's row instead of standing alone —
     // but only when that hazard has an event row today.
@@ -1153,7 +1194,7 @@ pub fn day_digest_rows(
                 .map(|j| &msgs[j])
                 .collect();
             tail.extend(&msgs[g.end..w]);
-            rows.push((i, fight_digest_row(g, &tail, &avatar_of)));
+            items.push((i, fight_item(g, &tail, &avatar_of)));
             gi += 1;
             i += 1;
             continue;
@@ -1165,7 +1206,7 @@ pub fn day_digest_rows(
         if death_set.contains(&i) {
             if !deaths_emitted {
                 deaths_emitted = true;
-                rows.push((i, deaths_row(msgs, &death_members, &avatar_of)));
+                items.push((i, deaths_item(msgs, &death_members, &avatar_of)));
             }
             i += 1;
             continue;
@@ -1182,7 +1223,17 @@ pub fn day_digest_rows(
             MessagePayload::CharacterMoved { .. }
             | MessagePayload::CharacterHidden { .. }
             | MessagePayload::AreaClosed { .. } => Some(Bucket::Movement),
-            // Everything else — loot, alliances, conditions, the rest.
+            // Survivors' wounds and hardship read as the day's injuries.
+            MessagePayload::CharacterWounded { .. }
+            | MessagePayload::CharacterStarved { .. }
+            | MessagePayload::CharacterDehydrated { .. } => Some(Bucket::Injuries),
+            // Alliances made, proposed, broken — the day's social story.
+            MessagePayload::AllianceFormed { .. }
+            | MessagePayload::AllianceProposed { .. }
+            | MessagePayload::AllianceDissolved { .. }
+            | MessagePayload::BetrayalTriggered { .. }
+            | MessagePayload::TrustShockBreak { .. } => Some(Bucket::Social),
+            // Everything else — loot, the rest.
             _ => Some(Bucket::Other),
         };
         if let Some(bucket) = bucket {
@@ -1229,16 +1280,9 @@ pub fn day_digest_rows(
                 if locs.is_empty() {
                     continue;
                 }
-                let more_locs = locs.len().saturating_sub(3);
-                let shown: Vec<&str> = locs.iter().take(3).map(String::as_str).collect();
-                let loc_txt = match shown.len() {
-                    1 => shown[0].to_string(),
-                    2 => format!("{} and {}", shown[0], shown[1]),
-                    _ => format!("{}, {}, and {}", shown[0], shown[1], shown[2]),
-                };
                 // Deaths from this hazard ride the row; ones already
                 // attached to a fight row stay there.
-                let mut lines: Vec<String> = hazard_deaths
+                let deaths: Vec<String> = hazard_deaths
                     .get(&noun.to_lowercase())
                     .map(|idxs| {
                         idxs.iter()
@@ -1261,38 +1305,90 @@ pub fn day_digest_rows(
                             .collect()
                     })
                     .unwrap_or_default();
-                let more_lines = lines.len().saturating_sub(DIGEST_CLUSTER_LINES);
-                lines.truncate(DIGEST_CLUSTER_LINES);
-                let more = more_locs + more_lines;
-                rows.push((
+                items.push((
                     first,
-                    digest_row("area", vec![], format!("{noun} in {loc_txt}."), lines, more),
+                    DigestItem::Area {
+                        noun,
+                        locations: locs,
+                        deaths,
+                    },
                 ));
             }
             continue;
         }
         let (kind, lead) = match bucket {
-            // Handled above: one row per hazard kind; deaths emit during the walk.
+            // Handled above: one item per hazard kind; deaths emit during the walk.
             Bucket::Area => continue,
             Bucket::Movement => ("movement", "The goblins reposition."),
-            Bucket::Other => ("other", "Elsewhere in the logs."),
+            _ => ("other", "Elsewhere in the logs."),
         };
-        let lines: Vec<String> = members
+        let lines: Vec<DigestLine> = members
             .iter()
             .filter_map(|&j| {
-                let text = msgs[j].content.trim();
-                (!text.is_empty()).then(|| text.to_string())
+                let m = &msgs[j];
+                let text = m.content.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let (dest, who, avatars) = match &m.payload {
+                    MessagePayload::CharacterMoved {
+                        character,
+                        to,
+                        to_sub,
+                        ..
+                    } => (
+                        Some(area_dest(to, *to_sub)),
+                        vec![character.name.clone()],
+                        vec![avatar_of(character)],
+                    ),
+                    _ => (None, Vec::new(), Vec::new()),
+                };
+                Some(DigestLine {
+                    section: match bucket {
+                        Bucket::Movement => Section::Movement,
+                        Bucket::Injuries => Section::Injuries,
+                        Bucket::Social => Section::Social,
+                        _ => Section::Elsewhere,
+                    },
+                    text: text.to_string(),
+                    dest,
+                    who,
+                    avatars,
+                })
             })
-            .take(DIGEST_CLUSTER_LINES)
             .collect();
-        let more = members.len().saturating_sub(lines.len());
-        rows.push((
+        items.push((
             first,
-            digest_row(kind, vec![], lead.to_string(), lines, more),
+            DigestItem::Lines {
+                kind,
+                lead,
+                total: members.len(),
+                lines,
+            },
         ));
     }
 
-    rows.sort_by_key(|(at, _)| *at);
+    items.sort_by_key(|(at, _)| *at);
+    items
+}
+
+fn area_dest(to: &shared::messages::AreaRef, sub: Option<u8>) -> String {
+    match sub {
+        Some(n) => format!("{} Triangle {}", to.name, n),
+        None => to.name.clone(),
+    }
+}
+
+/// JSON projection of the digest — the story rows, capped at
+/// `DIGEST_MAX_ROWS` with a tail note for what the cap dropped.
+pub fn day_digest_rows(
+    msgs: &[shared::messages::GameMessage],
+    avatars: &std::collections::HashMap<String, String>,
+) -> Vec<serde_json::Value> {
+    let mut rows: Vec<(usize, serde_json::Value)> = day_digest_items(msgs, avatars)
+        .into_iter()
+        .map(|(i, item)| (i, item.into_json()))
+        .collect();
     if rows.len() > DIGEST_MAX_ROWS {
         let dropped = rows.len() - (DIGEST_MAX_ROWS - 1);
         rows.truncate(DIGEST_MAX_ROWS - 1);
@@ -1310,13 +1406,362 @@ pub fn day_digest_rows(
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+impl DigestItem {
+    /// The capped story-row projection (what the timeline rendered as
+    /// JSON rows before the rendered summary).
+    fn into_json(self) -> serde_json::Value {
+        match self {
+            DigestItem::Area {
+                noun,
+                locations,
+                deaths,
+            } => {
+                let more_locs = locations.len().saturating_sub(3);
+                let shown: Vec<&str> = locations.iter().take(3).map(String::as_str).collect();
+                let loc_txt = match shown.len() {
+                    1 => shown[0].to_string(),
+                    2 => format!("{} and {}", shown[0], shown[1]),
+                    _ => format!("{}, {}, and {}", shown[0], shown[1], shown[2]),
+                };
+                let mut lines = deaths;
+                let more_lines = lines.len().saturating_sub(DIGEST_CLUSTER_LINES);
+                lines.truncate(DIGEST_CLUSTER_LINES);
+                digest_row(
+                    "area",
+                    vec![],
+                    format!("{noun} in {loc_txt}."),
+                    lines,
+                    more_locs + more_lines,
+                )
+            }
+            DigestItem::Fight {
+                people,
+                avatars,
+                beats,
+                deaths,
+                notes,
+                loot,
+                verdict,
+            } => {
+                let sig: Vec<&str> = beats
+                    .iter()
+                    .filter(|(s, _)| *s)
+                    .map(|(_, t)| t.as_str())
+                    .collect();
+                let ord: Vec<&str> = beats.iter().map(|(_, t)| t.as_str()).collect();
+                let (src, _) = if sig.is_empty() { (ord, ()) } else { (sig, ()) };
+                let more = if src.is_empty() {
+                    0
+                } else {
+                    src.len().saturating_sub(DIGEST_FIGHT_BEATS)
+                };
+                let mut lines: Vec<String> = src
+                    .iter()
+                    .take(DIGEST_FIGHT_BEATS)
+                    .map(|s| (*s).to_string())
+                    .collect();
+                lines.extend(deaths);
+                lines.extend(notes);
+                lines.extend(loot);
+                if let Some(v) = verdict {
+                    lines.push(v);
+                }
+                let listed = names_list(&people);
+                let lead = if listed.is_empty() {
+                    "A fight breaks out.".to_string()
+                } else if people.len() <= 1 {
+                    format!("{listed} clashes in combat.")
+                } else {
+                    format!("{listed} clash in combat.")
+                };
+                digest_row("fight", avatars, lead, lines, more)
+            }
+            DigestItem::Deaths {
+                names,
+                avatars,
+                mut lines,
+            } => {
+                let lead = if names.is_empty() {
+                    if lines.is_empty() {
+                        "Elsewhere in the logs.".to_string()
+                    } else {
+                        lines.remove(0)
+                    }
+                } else {
+                    let list = names_list(&names);
+                    if names.len() == 1 {
+                        format!("{list} falls.")
+                    } else {
+                        format!("{list} fall.")
+                    }
+                };
+                let more = lines.len().saturating_sub(DIGEST_CLUSTER_LINES);
+                lines.truncate(DIGEST_CLUSTER_LINES);
+                digest_row("death", avatars, lead, lines, more)
+            }
+            DigestItem::Lines {
+                kind,
+                lead,
+                total,
+                lines,
+            } => {
+                let texts: Vec<String> = lines.into_iter().map(|l| l.text).collect();
+                let shown: Vec<String> = texts.iter().take(DIGEST_CLUSTER_LINES).cloned().collect();
+                let more = total.saturating_sub(shown.len());
+                digest_row(kind, vec![], lead.to_string(), shown, more)
+            }
+        }
+    }
+}
+
+/// `<li>` fragments folded so long lists show their first entries and put
+/// the rest behind a `+N more` disclosure — nothing is dropped.
+fn fold_lis(lis: Vec<String>) -> String {
+    if lis.len() <= DIGEST_CLUSTER_LINES {
+        return lis.concat();
+    }
+    let shown: String = lis.iter().take(DIGEST_CLUSTER_LINES).cloned().collect();
+    let rest: String = lis.iter().skip(DIGEST_CLUSTER_LINES).cloned().collect();
+    format!(
+        "{shown}<details class=\"digest-more\"><summary>+{} more</summary><ul>{rest}</ul></details>",
+        lis.len() - DIGEST_CLUSTER_LINES
+    )
+}
+
+fn avatar_imgs(avatars: &[String]) -> String {
+    let mut out = String::from("<div class=\"digest-avatars\">");
+    for a in avatars {
+        out.push_str(&format!("<img src=\"{}\" alt=\"\">", html_escape(a)));
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn section_lis(items: Vec<DigestItem>) -> Vec<String> {
+    items
+        .into_iter()
+        .flat_map(|item| match item {
+            DigestItem::Lines { lines, .. } => lines
+                .into_iter()
+                .map(|l| format!("<li>{}</li>", html_escape(&l.text)))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Rendered day summary in the `art/summary-example.html` layout:
+/// narrative sections in fixed order, every list complete — overflow
+/// folds behind `+N more` disclosures. Nothing is elided.
+pub fn render_day_summary(
+    msgs: &[shared::messages::GameMessage],
+    avatars: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut areas: Vec<DigestItem> = Vec::new();
+    let mut fights: Vec<DigestItem> = Vec::new();
+    let mut deaths: Vec<DigestItem> = Vec::new();
+    let mut moves: Vec<DigestItem> = Vec::new();
+    let mut injuries: Vec<DigestItem> = Vec::new();
+    let mut social: Vec<DigestItem> = Vec::new();
+    let mut elsewhere: Vec<DigestItem> = Vec::new();
+    for (_, item) in day_digest_items(msgs, avatars) {
+        let rank = match &item {
+            DigestItem::Area { .. } => 0,
+            DigestItem::Fight { .. } => 1,
+            DigestItem::Deaths { .. } => 2,
+            DigestItem::Lines { lines, .. } => match lines.first().map(|l| l.section) {
+                Some(Section::Movement) => 3,
+                Some(Section::Injuries) => 4,
+                Some(Section::Social) => 5,
+                _ => 6,
+            },
+        };
+        match rank {
+            0 => areas.push(item),
+            1 => fights.push(item),
+            2 => deaths.push(item),
+            3 => moves.push(item),
+            4 => injuries.push(item),
+            5 => social.push(item),
+            _ => elsewhere.push(item),
+        }
+    }
+
+    let mut out = String::new();
+
+    // Events: every hazard, every location, every death that rode it.
+    if !areas.is_empty() {
+        out.push_str("<section class=\"digest-events\"><header><h3>Events</h3></header><dl>");
+        for item in areas {
+            if let DigestItem::Area {
+                noun,
+                locations,
+                deaths,
+            } = item
+            {
+                out.push_str("<dt>");
+                out.push_str(&html_escape(&noun));
+                out.push_str("</dt><dd>");
+                out.push_str(&html_escape(&locations.join("; ")));
+                out.push_str("</dd>");
+                for d in deaths {
+                    out.push_str("<dd class=\"event-death\">");
+                    out.push_str(&html_escape(&d));
+                    out.push_str("</dd>");
+                }
+            }
+        }
+        out.push_str("</dl></section>");
+    }
+
+    // Combat: one <dl> pair per fight — participants, then the whole
+    // fight behind a disclosure whose summary carries the verdict.
+    if !fights.is_empty() {
+        out.push_str("<section class=\"digest-combat\"><header><h3>Combat</h3></header><dl>");
+        for item in fights {
+            if let DigestItem::Fight {
+                people,
+                avatars,
+                beats,
+                deaths,
+                notes,
+                loot,
+                verdict,
+            } = item
+            {
+                out.push_str("<dt>");
+                out.push_str(&avatar_imgs(&avatars));
+                out.push_str("<mark>");
+                out.push_str(&html_escape(&names_list(&people)));
+                out.push_str("</mark></dt><dd><details class=\"combat-details\"><summary>");
+                out.push_str(&html_escape(
+                    &verdict.unwrap_or_else(|| "Fight record".to_string()),
+                ));
+                out.push_str("</summary><ol>");
+                for (_, beat) in &beats {
+                    out.push_str("<li>");
+                    out.push_str(&html_escape(beat));
+                    out.push_str("</li>");
+                }
+                for line in deaths.iter().chain(notes.iter()).chain(loot.iter()) {
+                    out.push_str("<li>");
+                    out.push_str(&html_escape(line));
+                    out.push_str("</li>");
+                }
+                out.push_str("</ol></details></dd>");
+            }
+        }
+        out.push_str("</dl></section>");
+    }
+
+    // Deaths: who fell, then everything that surrounded it.
+    if !deaths.is_empty() {
+        out.push_str("<section class=\"digest-deaths\"><header><h3>Deaths</h3></header>");
+        for item in deaths {
+            if let DigestItem::Deaths {
+                names,
+                avatars,
+                lines,
+            } = item
+            {
+                let mut lis: Vec<String> = Vec::new();
+                if !names.is_empty() {
+                    lis.push(format!(
+                        "<li>{}<mark>{}</mark>{}</li>",
+                        avatar_imgs(&avatars),
+                        html_escape(&names_list(&names)),
+                        if names.len() == 1 {
+                            " falls."
+                        } else {
+                            " fall."
+                        }
+                    ));
+                }
+                for line in lines {
+                    lis.push(format!("<li>{}</li>", html_escape(&line)));
+                }
+                out.push_str("<ul>");
+                out.push_str(&fold_lis(lis));
+                out.push_str("</ul>");
+            }
+        }
+        out.push_str("</section>");
+    }
+
+    // Movement: everyone who moved to a place reads as one line.
+    let mut groups: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut plain_moves: Vec<String> = Vec::new();
+    for item in moves {
+        if let DigestItem::Lines { lines, .. } = item {
+            for l in lines {
+                match l.dest {
+                    Some(dest) => match groups.iter_mut().find(|(d, _, _)| *d == dest) {
+                        Some((_, names, imgs)) => {
+                            for n in l.who {
+                                if !names.contains(&n) {
+                                    names.push(n);
+                                }
+                            }
+                            for a in l.avatars {
+                                if !imgs.contains(&a) {
+                                    imgs.push(a);
+                                }
+                            }
+                        }
+                        None => groups.push((dest, l.who, l.avatars)),
+                    },
+                    None => plain_moves.push(l.text),
+                }
+            }
+        }
+    }
+    if !groups.is_empty() || !plain_moves.is_empty() {
+        let mut lis: Vec<String> = groups
+            .into_iter()
+            .map(|(dest, names, avatars)| {
+                format!(
+                    "<li>{}<mark>{}</mark>{} to {}.</li>",
+                    avatar_imgs(&avatars),
+                    html_escape(&names_list(&names)),
+                    if names.len() == 1 { " moves" } else { " move" },
+                    html_escape(&dest)
+                )
+            })
+            .collect();
+        for text in plain_moves {
+            lis.push(format!("<li>{}</li>", html_escape(&text)));
+        }
+        out.push_str("<section class=\"digest-movement\"><header><h3>Movement</h3></header><ul>");
+        out.push_str(&fold_lis(lis));
+        out.push_str("</ul></section>");
+    }
+
+    for (title, class, items) in [
+        ("Injuries", "digest-injuries", injuries),
+        ("Social", "digest-social", social),
+        ("Elsewhere", "digest-else", elsewhere),
+    ] {
+        let lis = section_lis(items);
+        if lis.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "<section class=\"{class}\"><header><h3>{title}</h3></header><ul>"
+        ));
+        out.push_str(&fold_lis(lis));
+        out.push_str("</ul></section>");
+    }
+
+    out
+}
+
 /// One fight row: participant avatars, a lead sentence, quoted beats,
 /// then the outcome — deaths and loot that directly follow the run.
-fn fight_digest_row(
+fn fight_item(
     g: &FightGroup<'_>,
     tail: &[&shared::messages::GameMessage],
     avatar_of: &impl Fn(&shared::messages::CharacterRef) -> String,
-) -> serde_json::Value {
+) -> DigestItem {
     use shared::messages::{CharacterRef, MessagePayload};
 
     let mut people: Vec<CharacterRef> = Vec::new();
@@ -1337,30 +1782,18 @@ fn fight_digest_row(
         }
     }
 
-    // Beats: significant ones carry the story; a fight with none quotes
-    // ordinary swings so the row still reads as a fight.
-    let mut sig: Vec<String> = Vec::new();
-    let mut ordinary: Vec<String> = Vec::new();
+    // Beats in stream order with their significance flag: the JSON rows
+    // projection quotes significant ones (falling back to ordinary swings),
+    // the rendered summary lists every beat.
+    let mut beats: Vec<(bool, String)> = Vec::new();
     for m in &g.beats {
         if let MessagePayload::CombatBeat(b) = &m.payload {
             let (text, _) = beat_line(b, &m.content);
             if let Some(line) = text.lines().next().filter(|l| !l.is_empty()) {
-                if b.significant {
-                    sig.push(line.to_string());
-                } else {
-                    ordinary.push(line.to_string());
-                }
+                beats.push((b.significant, line.to_string()));
             }
         }
     }
-    let (shown, more) = if sig.is_empty() {
-        let more = ordinary.len().saturating_sub(DIGEST_FIGHT_BEATS);
-        (ordinary, more)
-    } else {
-        let more = sig.len().saturating_sub(DIGEST_FIGHT_BEATS);
-        (sig, more)
-    };
-    let mut lines: Vec<String> = shown.into_iter().take(DIGEST_FIGHT_BEATS).collect();
 
     let mut deaths: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -1410,27 +1843,42 @@ fn fight_digest_row(
             _ => {}
         }
     }
-    lines.extend(deaths);
-    lines.extend(notes);
-    lines.extend(loot);
     // No deaths to narrate -> the verdict line carries the outcome.
     // A stream with no closing result says nothing rather than claiming
     // a fight that is already over is still in progress.
-    if g.result.is_some() && lines.iter().all(|l| !l.ends_with("dies!")) {
-        lines.push(fight_result_text(g.result));
-    }
-
-    let names: Vec<String> = people.iter().map(|p| p.name.clone()).collect();
-    let listed = names_list(&names);
-    let lead = if listed.is_empty() {
-        "A fight breaks out.".to_string()
-    } else if people.len() <= 1 {
-        format!("{listed} clashes in combat.")
+    let shown: Vec<&str> = if beats.iter().any(|(s, _)| *s) {
+        beats
+            .iter()
+            .filter(|(s, _)| *s)
+            .map(|(_, t)| t.as_str())
+            .collect()
     } else {
-        format!("{listed} clash in combat.")
+        beats.iter().map(|(_, t)| t.as_str()).collect()
     };
-    let avatars: Vec<String> = people.iter().map(avatar_of).collect();
-    digest_row("fight", avatars, lead, lines, more)
+    let verdict = if g.result.is_some() {
+        let mut narrated = shown
+            .iter()
+            .take(DIGEST_FIGHT_BEATS)
+            .copied()
+            .chain(deaths.iter().map(String::as_str))
+            .chain(notes.iter().map(String::as_str))
+            .chain(loot.iter().map(String::as_str));
+        narrated
+            .all(|l| !l.ends_with("dies!"))
+            .then(|| fight_result_text(g.result))
+    } else {
+        None
+    };
+
+    DigestItem::Fight {
+        people: people.iter().map(|p| p.name.clone()).collect(),
+        avatars: people.iter().map(avatar_of).collect(),
+        beats,
+        deaths,
+        notes,
+        loot,
+        verdict,
+    }
 }
 
 pub fn render_commentary_card(seg: &announcers::CommentarySegment) -> String {
@@ -2880,19 +3328,117 @@ mod day_summary_card_tests {
         ctx.insert("selected_phase", "12");
         ctx.insert("selected_period", &serde_json::Value::Null);
         ctx.insert("filter_options", &Vec::<serde_json::Value>::new());
-        let rows = vec![serde_json::json!({
-            "kind": "fight",
-            "avatars": vec!["/uploads/avatars/a.png"],
-            "lead": "Alice and Bob clash in combat.",
-            "lines": vec!["Bob dies!"],
-            "more": 0,
-        })];
-        ctx.insert("day_digest_rows", &rows);
+        let msgs = vec![
+            beat(1, "Alice", "Bob", swing_miss(), false),
+            killed("Bob"),
+            ended(CombatResult::Victory {
+                victors: vec![cref("Alice")],
+            }),
+        ];
+        let digest_html = render_day_summary(&msgs, &std::collections::HashMap::new());
+        ctx.insert("day_digest_html", &digest_html);
         ctx.insert("digest_day", &2u32);
         let html = crate::templates::tera_engine::render("timeline.html", &ctx);
         assert!(html.contains("Day 2 in brief"), "digest head: {html}");
-        assert!(html.contains("clash in combat"), "digest lead row: {html}");
+        assert!(
+            html.contains("<mark>Alice and Bob</mark>"),
+            "digest dt: {html}"
+        );
         assert!(html.contains("Bob dies!"), "digest beat line: {html}");
+        assert!(html.contains("<details"), "fight disclosure: {html}");
+    }
+
+    /// The rendered summary lists every beat and folds long lists behind
+    /// `+N more` disclosures — nothing is elided (art/summary-example.html).
+    #[test]
+    fn render_day_summary_keeps_every_beat_and_folds_long_lists() {
+        let msgs = vec![
+            killed("V0"),
+            killed("V1"),
+            killed("V2"),
+            killed("V3"),
+            killed("V4"),
+            // A stray wound on a survivor rides the injuries section —
+            // placed before the fight so the fight's trailing-outcome
+            // window doesn't swallow it.
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                15,
+                "game:g".into(),
+                "Cleo is bruised.".into(),
+                MessagePayload::CharacterWounded {
+                    victim: cref("Cleo"),
+                    attacker: None,
+                    hp_lost: 1,
+                },
+            ),
+            beat(1, "A1", "B1", swing_miss(), false),
+            beat(2, "A2", "B2", swing_miss(), false),
+            beat(3, "A3", "B3", swing_miss(), false),
+            beat(4, "A4", "B4", swing_miss(), false),
+            ended(CombatResult::Draw),
+        ];
+        let html = render_day_summary(&msgs, &std::collections::HashMap::new());
+        for n in 1..=4 {
+            assert!(
+                html.contains(&format!("A{n} beat content")),
+                "beat {n}: {html}"
+            );
+        }
+        assert!(html.contains(r#"class="combat-details""#), "{html}");
+        assert!(html.contains("<h3>Deaths</h3>"), "{html}");
+        assert!(
+            html.contains("V0, V1, V2, V3, and V4</mark> fall."),
+            "death lead: {html}"
+        );
+        assert!(html.contains("+2 more"), "folded death lines: {html}");
+        assert!(html.contains("<h3>Injuries</h3>"), "{html}");
+        assert!(html.contains("Cleo is bruised."), "{html}");
+    }
+
+    /// Everyone who moved to the same place reads as one movement line
+    /// (art/summary-example.html: four goblins, one destination, one li).
+    #[test]
+    fn render_day_summary_groups_movement_by_destination() {
+        let moved = |who: &str, n: u32| {
+            GameMessage::new(
+                MessageSource::Game("g".into()),
+                2,
+                Phase::DAY_START,
+                5,
+                n,
+                "game:g".into(),
+                format!("{who} slips into the Dell"),
+                MessagePayload::CharacterMoved {
+                    character: cref(who),
+                    from: shared::messages::AreaRef {
+                        identifier: "a1".into(),
+                        name: "Woods".into(),
+                    },
+                    to: shared::messages::AreaRef {
+                        identifier: "a2".into(),
+                        name: "Dell".into(),
+                    },
+                    from_sub: None,
+                    to_sub: None,
+                },
+            )
+        };
+        let msgs = vec![moved("Alice", 1), moved("Bob", 2)];
+        let html = render_day_summary(&msgs, &std::collections::HashMap::new());
+        assert!(html.contains("<h3>Movement</h3>"), "{html}");
+        assert!(
+            html.contains("<mark>Alice and Bob</mark> move to Dell."),
+            "grouped move line: {html}"
+        );
+        assert_eq!(
+            html.matches("<li>").count(),
+            1,
+            "one li for both moves: {html}"
+        );
     }
 
     /// One fight fragmented by a death, a flee line and the terminal
