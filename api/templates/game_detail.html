@@ -31,6 +31,8 @@
     {% endif %}
     {% if game.private %}
       <button class="btn btn-ghost" hx-put="/api/games/{{ game.identifier }}/publish" hx-swap="none">Make public</button>
+    {% else %}
+      <button class="btn btn-ghost" hx-put="/api/games/{{ game.identifier }}/unpublish" hx-swap="none">Make private</button>
     {% endif %}
   </div>
 
