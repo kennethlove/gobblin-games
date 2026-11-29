@@ -9,7 +9,6 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use shared::{GameStatus, ListDisplayGame};
-use std::str::FromStr;
 use surrealdb_types::SerdeWrapper;
 
 // ── Game list types ─────────────────────────────────────────────────
@@ -1100,13 +1099,12 @@ pub async fn game_replay_handler(
 
 #[derive(Deserialize)]
 pub struct TimelineQuery {
-    pub filter: Option<String>,
-    pub character: Option<String>,
     pub day: Option<u32>,
-    pub phase: Option<String>,
 }
 
-/// GET /games/{id}/timeline — timeline view with period grid, filters, and event cards.
+/// GET /games/{id}/timeline — whole-day view: digest plus every event
+/// card for the selected (or current) day. Period/character/kind filters
+/// were removed; drilling back in comes later.
 pub async fn timeline_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -1153,33 +1151,17 @@ pub async fn timeline_handler(
         .bind(("identifier", identifier.clone()))
         .await;
 
-    // Full rows too: the `traits` field feeds the selected character's
-    // trait panel (Boon/Curse tags, spec §10.7).
-    let (character_refs, character_rows): (
-        Vec<shared::messages::CharacterRef>,
-        Vec<serde_json::Value>,
-    ) = match characters_result {
+    // Full rows feed the digest's avatars.
+    let character_rows: Vec<serde_json::Value> = match characters_result {
         Ok(mut result) => {
             let raw_rows: Vec<serde_json::Value> = result.take(0).unwrap_or_default();
-            let rows: Vec<serde_json::Value> = raw_rows
+            raw_rows
                 .into_iter()
                 .filter_map(|row| row["characters"].as_array().cloned())
                 .flatten()
-                .collect();
-            let refs = rows
-                .iter()
-                .filter_map(|t| {
-                    let id = t.get("identifier")?.as_str()?.to_string();
-                    let name = t.get("name")?.as_str()?.to_string();
-                    Some(shared::messages::CharacterRef {
-                        identifier: id.into(),
-                        name,
-                    })
-                })
-                .collect();
-            (refs, rows)
+                .collect()
         }
-        Err(_) => (vec![], vec![]),
+        Err(_) => vec![],
     };
 
     // ── Fetch messages ─────────────────────────────────────────────
@@ -1211,75 +1193,31 @@ pub async fn timeline_handler(
         .map(|m| m.phase)
         .unwrap_or(shared::messages::Phase::DAY_START);
 
-    let periods = shared::messages::summarize_periods(&messages, (current_day, current_phase));
-
-    let filter_str = params.filter.as_deref().unwrap_or("");
-    let character_filter_str = params.character.as_deref().unwrap_or("");
-    let selected_day = params.day;
-    let selected_phase = params
-        .phase
-        .as_deref()
-        .and_then(|p| shared::messages::Phase::from_str(p).ok());
-
-    // ── Filter events ──────────────────────────────────────────────
-    let filtered_events: Vec<shared::messages::GameMessage> = messages
+    // Whole-day view: the feed and digest show every message of the
+    // selected (or current) day. Period/character/kind filters were
+    // removed — drilling back in comes later.
+    let digest_day = params.day.unwrap_or(current_day);
+    let day_msgs: Vec<shared::messages::GameMessage> = messages
         .iter()
-        .filter(|m| {
-            if let (Some(day), Some(phase)) = (selected_day, selected_phase)
-                && (m.game_day != day || m.phase != phase)
-            {
-                return false;
-            }
-            if !filter_str.is_empty() {
-                let kind = m.payload.kind();
-                let kind_str = match kind {
-                    shared::messages::MessageKind::CharacterKilled => "death",
-                    shared::messages::MessageKind::Combat
-                    | shared::messages::MessageKind::CombatBeat
-                    | shared::messages::MessageKind::CombatRoundStart
-                    | shared::messages::MessageKind::CombatEnded
-                    | shared::messages::MessageKind::CharacterAttacked
-                    | shared::messages::MessageKind::CharacterWounded => "combat",
-                    shared::messages::MessageKind::AllianceFormed
-                    | shared::messages::MessageKind::AllianceProposed
-                    | shared::messages::MessageKind::AllianceDissolved
-                    | shared::messages::MessageKind::BetrayalTriggered
-                    | shared::messages::MessageKind::TrustShockBreak => "alliance",
-                    shared::messages::MessageKind::CharacterMoved
-                    | shared::messages::MessageKind::CharacterHidden
-                    | shared::messages::MessageKind::AreaClosed
-                    | shared::messages::MessageKind::AreaEvent => "movement",
-                    shared::messages::MessageKind::ItemFound
-                    | shared::messages::MessageKind::ItemUsed
-                    | shared::messages::MessageKind::ItemDropped
-                    | shared::messages::MessageKind::PatronGift => "items",
-                    _ => "",
-                };
-                if kind_str != filter_str {
-                    return false;
-                }
-            }
-            if !character_filter_str.is_empty() {
-                let character_id = character_refs
-                    .iter()
-                    .find(|t| t.name == character_filter_str)
-                    .map(|t| t.identifier.as_str());
-                if let Some(id) = character_id {
-                    if !m.payload.involves(id) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|m| m.game_day == digest_day)
         .cloned()
+        .collect();
+    let has_events = !day_msgs.is_empty();
+    let day_event_count = day_msgs.len();
+
+    let days: Vec<serde_json::Value> = (1..=current_day.max(digest_day))
+        .map(|d| {
+            serde_json::json!({
+                "day": d,
+                "event_count": messages.iter().filter(|m| m.game_day == d).count(),
+                "is_current": d == current_day,
+            })
+        })
         .collect();
 
     // ── Pre-render event cards ─────────────────────────────────────
     // Grouped rendering: combat beats collapse into one card per fight.
-    let rendered_events: Vec<String> = vec![game_detail::render_event_cards(&filtered_events)];
+    let rendered_events: Vec<String> = vec![game_detail::render_event_cards(&day_msgs)];
 
     // ── Build template context ─────────────────────────────────────
     let mut ctx = tera_engine::base_context(&format!("Timeline — {}", game.name), &auth);
@@ -1288,31 +1226,14 @@ pub async fn timeline_handler(
     ctx.insert("game_name", &game.name);
     ctx.insert("current_day", &current_day);
     ctx.insert("current_phase", &current_phase.to_string());
-    ctx.insert("periods", &periods);
-    ctx.insert("filter", filter_str);
-    ctx.insert("character_filter", character_filter_str);
-    ctx.insert("characters", &character_refs);
-    // Trait panel for the selected character (empty when no filter).
-    let selected_traits: Vec<characters::traits::TraitView> = if character_filter_str.is_empty() {
-        Vec::new()
-    } else {
-        character_rows
-            .iter()
-            .find(|row| row["name"].as_str() == Some(character_filter_str))
-            .map(game_detail::trait_views_from_row)
-            .unwrap_or_default()
-    };
-    ctx.insert("traits", &selected_traits);
+    ctx.insert("days", &days);
+    ctx.insert("selected_day", &digest_day);
+    ctx.insert("has_events", &has_events);
+    ctx.insert("day_event_count", &day_event_count);
     ctx.insert("rendered_events", &rendered_events);
 
-    // Day digest (9j4): text summary of the selected (or current) day's
-    // events, rendered above the feed. Avatars resolve per character row.
-    let digest_day = selected_day.unwrap_or(current_day);
-    let day_msgs: Vec<shared::messages::GameMessage> = messages
-        .iter()
-        .filter(|m| m.game_day == digest_day)
-        .cloned()
-        .collect();
+    // Day digest (9j4): text summary of the day's events, rendered
+    // above the feed. Avatars resolve per character row.
     let digest_avatars: std::collections::HashMap<String, String> = character_rows
         .iter()
         .filter_map(|row| {
@@ -1327,26 +1248,6 @@ pub async fn timeline_handler(
     let digest_html = game_detail::render_day_summary(&day_msgs, &digest_avatars);
     ctx.insert("day_digest_html", &digest_html);
     ctx.insert("digest_day", &digest_day);
-
-    ctx.insert("selected_day", &selected_day);
-    ctx.insert("selected_phase", &selected_phase.map(|p| p.to_string()));
-    // The selected period's summary (event/death counts) for the timeline
-    // header band; null when no period is selected.
-    let selected_period = match (selected_day, selected_phase) {
-        (Some(day), Some(phase)) => periods.iter().find(|p| p.day == day && p.phase == phase),
-        _ => None,
-    };
-    ctx.insert("selected_period", &selected_period);
-
-    let filter_options = vec![
-        serde_json::json!({"value": "", "label": "All", "icon_name": "list"}),
-        serde_json::json!({"value": "death", "label": "Deaths", "icon_name": "skull"}),
-        serde_json::json!({"value": "combat", "label": "Combat", "icon_name": "sword"}),
-        serde_json::json!({"value": "alliance", "label": "Alliances", "icon_name": "users"}),
-        serde_json::json!({"value": "movement", "label": "Movement", "icon_name": "map-pin"}),
-        serde_json::json!({"value": "items", "label": "Items", "icon_name": "backpack"}),
-    ];
-    ctx.insert("filter_options", &filter_options);
 
     let rendered = tera_engine::render("timeline.html", &ctx);
     html_with_csrf(rendered, &csrf)

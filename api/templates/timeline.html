@@ -14,30 +14,17 @@
     <a href="/games/{{ game_id }}/fights" class="btn-link">Fight replay</a>
   </div>
 
-  <div class="tl-layout{% if not periods %} is-single{% endif %}">
-    {% if periods %}
-    <aside class="tl-rail" aria-label="Period index">
-      {% for period in periods %}
-      {% set is_current = period.is_current %}
-      {% set is_selected = selected_day and selected_phase and period.day == selected_day and period.phase == selected_phase %}
-      {% set period_url = "/games/" ~ game_id ~ "/timeline?day=" ~ period.day ~ "&phase=" ~ period.phase %}
-      {% if filter %}{% set period_url = period_url ~ "&filter=" ~ filter %}{% endif %}
-      {% if character_filter %}{% set period_url = period_url ~ "&character=" ~ character_filter %}{% endif %}
-      {% set period_class = "" %}
-      {% set period_cur = "false" %}
-      {% if is_selected %}{% set period_class = "is-selected" %}{% set period_cur = "page" %}{% endif %}
-      <a href="{{ period_url }}" class="tl-period {{ period_class }}" aria-current="{{ period_cur }}">
-        <span class="tl-label">D{{ period.day }} {{ period.phase | phase_label }}</span>
-        {% if is_current %}
+  <div class="tl-layout{% if days | length <= 1 %} is-single{% endif %}">
+    {% if days | length != 1 %}
+    <aside class="tl-rail" aria-label="Day index">
+      {% for d in days %}
+      {% set is_selected = d.day == selected_day %}
+      <a href="/games/{{ game_id }}/timeline?day={{ d.day }}" class="tl-period{% if is_selected %} is-selected{% endif %}" aria-current="{% if is_selected %}page{% else %}false{% endif %}">
+        <span class="tl-label">D{{ d.day }}</span>
+        {% if d.is_current %}
         <span class="tl-now">Now</span>
         {% endif %}
-        {% if period.deaths != 0 %}
-        <span class="tl-deaths">
-          {{ "skull" | icon | safe }}
-          {{ period.deaths }}
-        </span>
-        {% endif %}
-        <span class="tl-count">{{ period.event_count }}</span>
+        <span class="tl-count">{{ d.event_count }}</span>
       </a>
       {% endfor %}
     </aside>
@@ -52,101 +39,24 @@
         {{ day_digest_html | safe }}
       </section>
       {% endif %}
-      <div class="filter-pills tl-filters tight">
-        {% for f in filter_options %}
-        {% set is_active = f.value == filter %}
-        {% set chip_url = "/games/" ~ game_id ~ "/timeline?filter=" ~ f.value %}
-        {% if selected_day %}{% set chip_url = chip_url ~ "&day=" ~ selected_day %}{% endif %}
-        {% if selected_phase %}{% set chip_url = chip_url ~ "&phase=" ~ selected_phase %}{% endif %}
-        {% if character_filter %}{% set chip_url = chip_url ~ "&character=" ~ character_filter %}{% endif %}
-        {% set chip_class = "filter-pill" %}
-        {% if is_active %}{% set chip_class = "filter-pill active" %}{% endif %}
-        <a href="{{ chip_url }}" class="{{ chip_class }}">
-          {{ f.icon_name | icon | safe }} {{ f.label }}
-        </a>
+
+      <div class="tl-head">
+        <h2>Full log</h2>
+        <div class="tl-meta">
+          <span>{{ day_event_count }} events</span>
+        </div>
+      </div>
+      {% if has_events %}
+      <div class="tl-events">
+        {% for card_html in rendered_events %}
+        {{ card_html | safe }}
         {% endfor %}
       </div>
-
-      {% if characters %}
-      <div class="filter-pills tl-filters">
-        {% set is_all = character_filter == "" %}
-        {% set all_url = "/games/" ~ game_id ~ "/timeline" %}
-        {% if filter %}{% set all_url = all_url ~ "?filter=" ~ filter %}{% endif %}
-        {% if selected_day %}{% set all_url = all_url ~ "&day=" ~ selected_day %}{% endif %}
-        {% if selected_phase %}{% set all_url = all_url ~ "&phase=" ~ selected_phase %}{% endif %}
-        {% set all_class = "filter-pill" %}
-        {% if is_all %}{% set all_class = "filter-pill active" %}{% endif %}
-        <a href="{{ all_url }}" class="{{ all_class }}">
-          All
-        </a>
-        {% for character in characters %}
-        {% set is_active = character_filter == character.name %}
-        {% set t_url = "/games/" ~ game_id ~ "/timeline?character=" ~ character.name %}
-        {% if filter %}{% set t_url = t_url ~ "&filter=" ~ filter %}{% endif %}
-        {% if selected_day %}{% set t_url = t_url ~ "&day=" ~ selected_day %}{% endif %}
-        {% if selected_phase %}{% set t_url = t_url ~ "&phase=" ~ selected_phase %}{% endif %}
-        {% set t_class = "filter-pill" %}
-        {% if is_active %}{% set t_class = "filter-pill active" %}{% endif %}
-        <a href="{{ t_url }}" class="{{ t_class }}">
-          {{ character.name }}
-        </a>
-        {% endfor %}
-      </div>
-      {% endif %}
-
-      {# Per-character traits follow the chip row: Boon/Curse tag + effect
-         lines for the selected goblin (spec §10.7); hidden when nobody is
-         selected. Rows live in trait_list.html. #}
-      {% if traits %}
-        {% include "trait_list.html" %}
-      {% endif %}
-
-      {% if selected_day and selected_phase %}
-        <div class="tl-head">
-          <h2>Day {{ selected_day }} · {{ selected_phase | phase_label }}</h2>
-          {% if selected_period %}
-          <div class="tl-meta">
-            <span>{{ selected_period.event_count }} events</span>
-            {% if selected_period.deaths != 0 %}
-            <span class="tl-deaths">
-              {{ "skull" | icon | safe }}
-              {{ selected_period.deaths }}
-            </span>
-            {% endif %}
-          </div>
-          {% endif %}
-        </div>
-        {% if rendered_events %}
-        <div class="tl-events">
-          {% for card_html in rendered_events %}
-          {{ card_html | safe }}
-          {% endfor %}
-        </div>
-        {% else %}
-        <div class="tl-empty">
-          {{ "ghost" | icon | safe }}
-          <p>No events for this period.</p>
-        </div>
-        {% endif %}
       {% else %}
-        {% if periods %}
-        <div class="tl-empty">
-          {{ "ghost" | icon | safe }}
-          <p>Choose a period from the index.</p>
-          {% for p in periods %}
-          {% if p.is_current %}
-          <a href="/games/{{ game_id }}/timeline?day={{ p.day }}&phase={{ p.phase }}{% if filter %}&filter={{ filter }}{% endif %}{% if character_filter %}&character={{ character_filter }}{% endif %}">
-            Open {{ p.day }} {{ p.phase | phase_label }}
-          </a>
-          {% endif %}
-          {% endfor %}
-        </div>
-        {% else %}
-        <div class="tl-empty">
-          {{ "ghost" | icon | safe }}
-          <p>No periods yet.</p>
-        </div>
-        {% endif %}
+      <div class="tl-empty">
+        {{ "ghost" | icon | safe }}
+        <p>No events this day.</p>
+      </div>
       {% endif %}
     </div>
   </div>
