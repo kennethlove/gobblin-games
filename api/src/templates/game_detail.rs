@@ -2132,6 +2132,229 @@ pub fn render_day_summary(
     out
 }
 
+// ── Forecast (ov4): arena map + hazard spans at the top of the digest ──
+
+/// One hazard's day summary: where it hit, what it was, and the span
+/// of phases it was announced across (the engine re-announces every
+/// active cell hazard each phase, so the messages carry the duration).
+#[derive(Debug, PartialEq)]
+struct ForecastRow {
+    area_id: String,
+    area: String,
+    triangle: Option<u8>,
+    noun: String,
+    first: shared::messages::Phase,
+    last: shared::messages::Phase,
+}
+
+/// First letter upper: the noun rides lowercase in the engine prose
+/// ("heatwave") but the forecast line reads "Heatwave".
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Group the day's area events by (area, triangle, noun); first and
+/// last phase across the repeats is the "from 02 to 06" span. Legacy
+/// rows (no event_name) fall back to the kind word; rows without a
+/// triangle stay area-wide.
+fn forecast_rows(msgs: &[shared::messages::GameMessage]) -> Vec<ForecastRow> {
+    let mut rows: Vec<ForecastRow> = Vec::new();
+    for m in msgs {
+        let (area_id, area, triangle, noun) = match &m.payload {
+            shared::messages::MessagePayload::AreaEvent {
+                area,
+                kind,
+                event_name,
+                triangle,
+                ..
+            } => {
+                let raw = if event_name.is_empty() {
+                    kind_word(*kind)
+                } else {
+                    event_name.as_str()
+                };
+                (
+                    area.identifier.to_string(),
+                    area.name.clone(),
+                    *triangle,
+                    capitalize(raw),
+                )
+            }
+            _ => continue,
+        };
+        match rows
+            .iter_mut()
+            .find(|r| r.area_id == area_id && r.triangle == triangle && r.noun == noun)
+        {
+            Some(r) => {
+                if m.phase < r.first {
+                    r.first = m.phase;
+                }
+                if m.phase > r.last {
+                    r.last = m.phase;
+                }
+            }
+            None => rows.push(ForecastRow {
+                area_id,
+                area,
+                triangle,
+                noun,
+                first: m.phase,
+                last: m.phase,
+            }),
+        }
+    }
+    rows.sort_by(|a, b| (&a.area, a.triangle, &a.noun).cmp(&(&b.area, b.triangle, &b.noun)));
+    rows
+}
+
+fn forecast_line(r: &ForecastRow) -> String {
+    let loc = match r.triangle {
+        Some(t) => format!("{}, Triangle {}", r.area, t),
+        None => r.area.clone(),
+    };
+    if r.first == r.last {
+        format!("{loc}: {} from {}", r.noun, r.first)
+    } else {
+        format!("{loc}: {} from {} to {}", r.noun, r.first, r.last)
+    }
+}
+
+/// The arena as flat hexes: every area hex drawn, wedges that saw a
+/// hazard that day filled and tooltipped with their forecast line.
+/// Geometry mirrors `Axial::to_pixel` (pointy-top); wedge i spans
+/// corner i..i+1 — the edge in axial direction i, so Triangle N lands
+/// on wedge N-1 (same indexing as `SubTriangle`).
+fn forecast_svg(rows: &[ForecastRow], layout: &[(String, String, areas::hex::Axial)]) -> String {
+    const SIZE: f64 = 44.0;
+    let corners: [(f64, f64); 6] = {
+        let s = SIZE;
+        let h = SIZE * 3.0_f64.sqrt() / 2.0;
+        [
+            (0.0, -s),
+            (h, -s / 2.0),
+            (h, s / 2.0),
+            (0.0, s),
+            (-h, s / 2.0),
+            (-h, -s / 2.0),
+        ]
+    };
+    let hex_points: String = corners
+        .iter()
+        .map(|(x, y)| format!("{x:.1},{y:.1}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (_, _, ax) in layout {
+        let (cx, cy) = ax.to_pixel(SIZE);
+        for (dx, dy) in corners {
+            min_x = min_x.min(cx + dx);
+            min_y = min_y.min(cy + dy);
+            max_x = max_x.max(cx + dx);
+            max_y = max_y.max(cy + dy);
+        }
+    }
+    let pad = 8.0;
+    let mut out = format!(
+        "<svg class=\"forecast-map\" viewBox=\"{:.1} {:.1} {:.1} {:.1}\" role=\"img\" aria-label=\"Arena map with the day's hazards\">",
+        min_x - pad,
+        min_y - pad,
+        (max_x - min_x) + pad * 2.0,
+        (max_y - min_y) + pad * 2.0
+    );
+    for (area_id, name, ax) in layout {
+        let (cx, cy) = ax.to_pixel(SIZE);
+        let hit: Vec<&ForecastRow> = rows.iter().filter(|r| &r.area_id == area_id).collect();
+        let hex_hit = hit.iter().any(|r| r.triangle.is_none());
+        out.push_str(&format!(
+            "<g class=\"fc-area\" transform=\"translate({cx:.1} {cy:.1})\">"
+        ));
+        out.push_str(&format!(
+            "<polygon class=\"fc-hex{}\" points=\"{hex_points}\">",
+            if hex_hit { " fc-hex-hit" } else { "" }
+        ));
+        if hex_hit {
+            let titles: Vec<String> = hit
+                .iter()
+                .filter(|r| r.triangle.is_none())
+                .map(|r| html_escape(&forecast_line(r)))
+                .collect();
+            out.push_str(&format!("<title>{}</title>", titles.join(" · ")));
+        }
+        out.push_str("</polygon>");
+        for i in 0..6u8 {
+            let (x1, y1) = corners[i as usize];
+            let (x2, y2) = corners[(i as usize + 1) % 6];
+            let points = format!("0,0 {x1:.1},{y1:.1} {x2:.1},{y2:.1}");
+            let wedge_rows: Vec<&ForecastRow> = hit
+                .iter()
+                .filter(|r| r.triangle == Some(i + 1))
+                .copied()
+                .collect();
+            if wedge_rows.is_empty() {
+                out.push_str(&format!(
+                    "<polygon class=\"fc-wedge\" points=\"{points}\"/>"
+                ));
+            } else {
+                let titles: Vec<String> = wedge_rows
+                    .iter()
+                    .map(|r| html_escape(&forecast_line(r)))
+                    .collect();
+                out.push_str(&format!(
+                    "<polygon class=\"fc-wedge fc-wedge-hit\" points=\"{points}\"><title>{}</title></polygon>",
+                    titles.join(" · ")
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "<text class=\"fc-label\" y=\"3\">{}</text>",
+            html_escape(name)
+        ));
+        out.push_str("</g>");
+    }
+    out.push_str("</svg>");
+    out
+}
+
+/// Forecast (ov4): arena map + one line per hazard the day saw. Empty
+/// when the day had no area events — the section stays out of the way.
+pub fn render_forecast(
+    msgs: &[shared::messages::GameMessage],
+    areas: &[areas::AreaDetails],
+) -> String {
+    let rows = forecast_rows(msgs);
+    if rows.is_empty() || areas.is_empty() {
+        return String::new();
+    }
+    let layout: Vec<(String, String, areas::hex::Axial)> = areas
+        .iter()
+        .filter_map(|a| {
+            let id = a.area?;
+            let ax = a.axial.unwrap_or_else(|| areas::location::area_axial(id));
+            let name = if a.name.is_empty() {
+                id.to_string()
+            } else {
+                a.name.clone()
+            };
+            Some((id.to_string(), name, ax))
+        })
+        .collect();
+    let svg = forecast_svg(&rows, &layout);
+    let lis: Vec<String> = rows
+        .iter()
+        .map(|r| format!("<li>{}</li>", html_escape(&forecast_line(r))))
+        .collect();
+    format!(
+        "<section class=\"digest-forecast\"><header><h3>Forecast</h3></header>{}<ul>{}</ul></section>",
+        svg,
+        lis.join("")
+    )
+}
+
 /// One fight row: participant avatars, a lead sentence, quoted beats,
 /// then the outcome — deaths and loot that directly follow the run.
 fn fight_item(
@@ -3920,6 +4143,83 @@ mod day_summary_card_tests {
 
     /// The rendered summary lists every beat and folds long lists behind
     /// `+N more` disclosures — nothing is elided (art/summary-example.html).
+    #[test]
+    fn forecast_spans_phases_and_falls_back_for_legacy_rows() {
+        use shared::messages::{AreaEventKind, AreaRef, MessagePayload, Phase};
+        let hub = AreaRef {
+            identifier: "a1".into(),
+            name: "Hub".into(),
+        };
+        let mk = |phase: &str, triangle: Option<u8>, name: &str, kind: AreaEventKind| {
+            GameMessage::new(
+                shared::messages::MessageSource::Game("g".into()),
+                2,
+                phase.parse::<Phase>().unwrap(),
+                1,
+                0,
+                "game:g".into(),
+                String::new(),
+                MessagePayload::AreaEvent {
+                    area: hub.clone(),
+                    kind,
+                    event_name: name.into(),
+                    triangle,
+                    description: String::new(),
+                },
+            )
+        };
+        let msgs = vec![
+            mk("10", Some(5), "heatwave", AreaEventKind::Hazard),
+            mk("12", Some(5), "heatwave", AreaEventKind::Hazard),
+            mk("14", Some(5), "heatwave", AreaEventKind::Hazard),
+            mk("04", None, "", AreaEventKind::Flood),
+        ];
+        let rows = forecast_rows(&msgs);
+        assert_eq!(rows.len(), 2, "same place+kind dedupes: {rows:?}");
+        assert_eq!(forecast_line(&rows[0]), "Hub: Flood from 04");
+        assert_eq!(
+            forecast_line(&rows[1]),
+            "Hub, Triangle 5: Heatwave from 10 to 14"
+        );
+    }
+
+    #[test]
+    fn forecast_svg_marks_wedges_and_tooltips_the_line() {
+        use shared::messages::{AreaEventKind, AreaRef, MessagePayload, Phase};
+        let hub = AreaRef {
+            identifier: "a1".into(),
+            name: "Hub".into(),
+        };
+        let msgs = vec![GameMessage::new(
+            shared::messages::MessageSource::Game("g".into()),
+            2,
+            "04".parse::<Phase>().unwrap(),
+            1,
+            0,
+            "game:g".into(),
+            String::new(),
+            MessagePayload::AreaEvent {
+                area: hub,
+                kind: AreaEventKind::Hazard,
+                event_name: "wildfire".into(),
+                triangle: Some(3),
+                description: String::new(),
+            },
+        )];
+        let rows = forecast_rows(&msgs);
+        let layout = vec![(
+            "a1".to_string(),
+            "Hub".to_string(),
+            areas::hex::Axial::new(0, 0),
+        )];
+        let svg = forecast_svg(&rows, &layout);
+        assert!(svg.contains("forecast-map"), "{svg}");
+        assert!(svg.contains("fc-wedge-hit"), "{svg}");
+        assert!(svg.contains("Wildfire from 04"), "{svg}");
+        assert!(svg.contains("Hub"), "{svg}");
+        assert!(svg.contains("viewBox"), "{svg}");
+    }
+
     #[test]
     fn render_day_summary_keeps_every_beat_and_folds_long_lists() {
         let msgs = vec![

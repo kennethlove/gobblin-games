@@ -2162,6 +2162,45 @@ h1, h2, h3, h4 { text-wrap: balance; }
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
 }
+/* Forecast (ov4): the arena map and the day's hazard spans, first
+   thing in the digest. Event wedges carry the death red at soft fill
+   so quiet wedges stay background. */
+.digest-forecast {
+  margin-bottom: var(--gap-md);
+}
+.digest-forecast .forecast-map {
+  display: block;
+  width: 100%;
+  max-width: 440px;
+  height: auto;
+  margin-bottom: var(--gap-sm);
+}
+.fc-hex {
+  fill: var(--surface-2);
+  stroke: var(--border);
+  stroke-width: 1.5;
+}
+.fc-hex-hit {
+  stroke: var(--event-death);
+  stroke-width: 2.5;
+}
+.fc-wedge {
+  fill: transparent;
+  stroke: var(--border);
+  stroke-width: 0.5;
+}
+.fc-wedge-hit {
+  fill: var(--event-death-soft);
+  stroke: var(--event-death);
+  stroke-width: 1.5;
+}
+.fc-label {
+  fill: var(--muted);
+  font-size: 10px;
+  text-anchor: middle;
+  font-family: var(--font-body);
+  pointer-events: none;
+}
 /* Day digest — text summary rows above the timeline feed (9j4). */
 .day-digest {
   background: var(--surface);
