@@ -2213,17 +2213,25 @@ h1, h2, h3, h4 { text-wrap: balance; }
   font-family: var(--font-body);
   pointer-events: none;
 }
-/* Forecast gantt — one row per triangle, twelve phase slots, coloured bars */
-.gantt { display: grid; gap: 4px; }
+/* Forecast gantt — sector rows with a triangle disclosure, twelve phase slots, coloured bars */
+.gantt-scroll { overflow-x: auto; max-width: 100%; }
+.gantt { display: grid; gap: 4px; min-width: 620px; }
 .gantt-axis,
-.gantt-row { display: grid; grid-template-columns: 150px 1fr; gap: var(--gap-sm); }
+.gantt-row { display: grid; grid-template-columns: 160px 1fr; gap: var(--gap-sm); }
 .gantt-axis .gantt-track { display: grid; grid-template-columns: repeat(12, 1fr); }
-.gantt-tick { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.gantt-label { font-size: 11px; color: var(--muted); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.gantt-track { position: relative; }
-.gantt-lane { position: relative; height: 16px; }
-.gantt-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; border-radius: var(--radius-sm); }
-.gantt-bar-name { position: absolute; left: 100%; top: 50%; transform: translateY(-50%); margin-left: 4px; padding: 0 4px; font-size: 10px; white-space: nowrap; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); z-index: 2; }
+.gantt-tick { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.gantt-label { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gantt-row-sector .gantt-label { font-size: 13px; color: var(--fg); }
+.gantt-track { position: relative; min-height: 22px; background-image: repeating-linear-gradient(to right, var(--border) 0 1px, transparent 1px calc(100% / 12)); }
+.gantt-bar { position: absolute; bottom: 0; top: auto; min-width: 3px; border-radius: var(--radius-sm); }
+.gantt-sector > summary { cursor: pointer; list-style: none; -webkit-details-marker: none; }
+.gantt-sector > summary .gantt-label::after { content: " ▸"; }
+.gantt-sector[open] > summary .gantt-label::after { content: " ▾"; }
+.gantt-tris { display: grid; gap: 2px; padding-left: var(--gap-sm); }
+.gantt-row.is-quiet { opacity: 0.5; }
+.gantt-key { display: flex; flex-wrap: wrap; gap: var(--gap-sm); margin-top: var(--gap-sm); padding-top: var(--gap-xs); border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.gantt-key span { display: inline-flex; align-items: center; gap: 6px; }
+.gantt-key i { display: inline-block; width: 12px; height: 12px; border-radius: var(--radius-sm); }
 .fc-fire { background: var(--forecast-fire); }
 .fc-flood { background: var(--forecast-flood); }
 .fc-quake { background: var(--forecast-quake); }
