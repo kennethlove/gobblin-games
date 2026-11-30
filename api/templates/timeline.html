@@ -37,6 +37,12 @@
           <h2>Day {{ digest_day }} in brief</h2>
         </div>
         {% if forecast_html is defined and forecast_html %}{{ forecast_html | safe }}{% endif %}
+        {% if combat_rows_html is defined and combat_rows_html %}
+        <section class="digest-combat" aria-label="Fights">
+          <header><h3>Fights</h3></header>
+          {{ combat_rows_html | safe }}
+        </section>
+        {% endif %}
         {{ day_digest_html | safe }}
       </section>
       {% endif %}

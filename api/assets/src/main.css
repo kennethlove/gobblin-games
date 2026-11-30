@@ -2233,6 +2233,17 @@ h1, h2, h3, h4 { text-wrap: balance; }
 .gantt-key span { display: inline-flex; align-items: center; gap: 6px; }
 .gantt-key i { display: inline-block; width: 12px; height: 12px; border-radius: var(--radius-sm); }
 .fc-fire { background: var(--forecast-fire); }
+
+/* Digest combat — one row per fight: time, then fighters */
+.digest-combat { margin-top: var(--gap-lg); }
+.combat-row { display: grid; grid-template-columns: 64px 1fr; gap: var(--gap-sm); align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+.combat-time { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.combat-fighters { display: flex; flex-wrap: wrap; gap: var(--gap-md); align-items: center; }
+.combat-fighter { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--fg); }
+.combat-fighter.is-winner { font-weight: 700; }
+.combat-fighter.is-dead { color: var(--muted); }
+.combat-avatar { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; border: 1px solid var(--border); }
+.combat-fighter.is-dead .combat-avatar { filter: grayscale(1); opacity: 0.65; }
 .fc-flood { background: var(--forecast-flood); }
 .fc-quake { background: var(--forecast-quake); }
 .fc-hazard { background: var(--forecast-hazard); }

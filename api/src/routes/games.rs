@@ -1254,6 +1254,8 @@ pub async fn timeline_handler(
     let forecast_html =
         game_detail::render_forecast(&day_msgs, &fetch_game_areas(&state, &identifier).await);
     ctx.insert("forecast_html", &forecast_html);
+    let combat_html = game_detail::render_combat_rows(&day_msgs, &digest_avatars);
+    ctx.insert("combat_rows_html", &combat_html);
 
     let rendered = tera_engine::render("timeline.html", &ctx);
     html_with_csrf(rendered, &csrf)
