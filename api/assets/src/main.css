@@ -42,6 +42,12 @@
   --event-affliction-soft: oklch(95% 0.025 320);
   --event-phobia: oklch(44% 0.09 200);
   --event-phobia-soft: oklch(94% 0.02 200);
+  --forecast-fire: oklch(58% 0.18 30);
+  --forecast-flood: oklch(55% 0.15 255);
+  --forecast-quake: oklch(52% 0.13 290);
+  --forecast-hazard: oklch(62% 0.14 85);
+  --forecast-storm: oklch(58% 0.12 205);
+  --forecast-other: oklch(55% 0.02 260);
   --event-trauma: oklch(38% 0.09 40);
   --event-trauma-soft: oklch(95% 0.02 40);
   --kind-death: var(--event-death);
@@ -140,6 +146,12 @@
   --event-affliction-soft: oklch(21% 0.05 320);
   --event-phobia: oklch(86% 0.08 200);
   --event-phobia-soft: oklch(21% 0.05 200);
+  --forecast-fire: oklch(58% 0.18 30);
+  --forecast-flood: oklch(55% 0.15 255);
+  --forecast-quake: oklch(52% 0.13 290);
+  --forecast-hazard: oklch(62% 0.14 85);
+  --forecast-storm: oklch(58% 0.12 205);
+  --forecast-other: oklch(55% 0.02 260);
   --event-trauma: oklch(86% 0.08 40);
   --event-trauma-soft: oklch(21% 0.05 40);
   --kind-death: var(--event-death);
@@ -2201,6 +2213,24 @@ h1, h2, h3, h4 { text-wrap: balance; }
   font-family: var(--font-body);
   pointer-events: none;
 }
+/* Forecast gantt — one row per triangle, twelve phase slots, coloured bars */
+.gantt { display: grid; gap: 4px; }
+.gantt-axis,
+.gantt-row { display: grid; grid-template-columns: 150px 1fr; gap: var(--gap-sm); }
+.gantt-axis .gantt-track { display: grid; grid-template-columns: repeat(12, 1fr); }
+.gantt-tick { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.gantt-label { font-size: 11px; color: var(--muted); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gantt-track { position: relative; }
+.gantt-lane { position: relative; height: 16px; }
+.gantt-bar { position: absolute; top: 2px; bottom: 2px; min-width: 3px; border-radius: var(--radius-sm); }
+.gantt-bar-name { position: absolute; left: 100%; top: 50%; transform: translateY(-50%); margin-left: 4px; padding: 0 4px; font-size: 10px; white-space: nowrap; color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); z-index: 2; }
+.fc-fire { background: var(--forecast-fire); }
+.fc-flood { background: var(--forecast-flood); }
+.fc-quake { background: var(--forecast-quake); }
+.fc-hazard { background: var(--forecast-hazard); }
+.fc-storm { background: var(--forecast-storm); }
+.fc-other { background: var(--forecast-other); }
+
 /* Day digest — text summary rows above the timeline feed (9j4). */
 .day-digest {
   background: var(--surface);
